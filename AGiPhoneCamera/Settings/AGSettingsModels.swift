@@ -37,6 +37,7 @@ public enum AGCameraMode: String, CaseIterable, Identifiable, Codable, Sendable 
 // MARK: - Image Processing Modes
 
 public enum AGProcessingMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case stockOff = "Off"
     case pure = "Pure"
     case natural = "Natural"
     case smartHDR = "Smart HDR"
@@ -44,13 +45,15 @@ public enum AGProcessingMode: String, CaseIterable, Identifiable, Codable, Senda
     public var id: String { rawValue }
     public var displayName: String {
         switch self {
-        case .pure: return "AG Pure (Process Zero)"
-        case .natural: return "AG Natural"
-        case .smartHDR: return "AG Smart HDR"
+        case .stockOff: return "Stock Default (Off)"
+        case .pure: return "IG Pure (Process Zero)"
+        case .natural: return "IG Natural"
+        case .smartHDR: return "IG Smart HDR"
         }
     }
     public var subtitle: String {
         switch self {
+        case .stockOff: return "Native iPhone camera · Zero extra GPU load"
         case .pure: return "Bayer RAW-first · Minimal processing"
         case .natural: return "Natural colour · Balanced detail"
         case .smartHDR: return "Multi-frame bracket fusion"
@@ -484,6 +487,16 @@ public struct AGStyleSettings: Codable, Equatable, Sendable {
     public var halation: Double = 0.0              // 0...1
 
     public init() {}
+
+    public var hasActiveEffect: Bool {
+        let lookActive = (look != .agNeutral && look != .agCustom && lookIntensity > 0.005)
+        let texActive = (texturePreset != .standard && textureIntensity > 0.005)
+        return lookActive || texActive ||
+               abs(tone) > 0.005 || abs(colour) > 0.005 || abs(warmth) > 0.005 ||
+               abs(tint) > 0.005 || abs(saturation) > 0.005 || abs(vibrance) > 0.005 ||
+               abs(contrast) > 0.005 || abs(highlights) > 0.005 || abs(shadows) > 0.005 ||
+               glowIntensity > 0.005 || grainStrength > 0.005 || fade > 0.005 || halation > 0.005
+    }
 }
 
 public struct AGColorGradingSettings: Codable, Equatable, Sendable {
@@ -516,6 +529,18 @@ public struct AGColorGradingSettings: Codable, Equatable, Sendable {
     public var hslLuminance: [Double] = Array(repeating: 0.0, count: 8)
 
     public init() {}
+
+    public var hasActiveEffect: Bool {
+        let identity = [0.0, 0.25, 0.5, 0.75, 1.0]
+        return abs(exposureEV) > 0.005 || abs(blackPoint) > 0.005 || abs(whitePoint - 1.0) > 0.005 ||
+               abs(temperatureKelvin - 6500.0) > 10.0 || abs(tintOffset) > 0.5 ||
+               sharpness > 0.005 || noiseReduction > 0.005 || vignette > 0.005 ||
+               shadowSaturation > 0.005 || midtoneSaturation > 0.005 || highlightSaturation > 0.005 ||
+               masterCurve != identity || redCurve != identity || greenCurve != identity || blueCurve != identity ||
+               hslHueShift.contains { abs($0) > 0.005 } ||
+               hslSaturation.contains { abs($0) > 0.005 } ||
+               hslLuminance.contains { abs($0) > 0.005 }
+    }
 }
 
 public struct AGPortraitSettings: Codable, Equatable, Sendable {
@@ -566,6 +591,36 @@ public struct AGRenderConfiguration: Codable, Equatable, Sendable {
     public var cropAspectRatio: AGAspectRatio? = nil
 
     public init() {}
+
+    /// True ONLY when at least one software image-processing stage needs to run.
+    /// When false, live preview bypasses Core Image & Metal shaders completely (0% GPU heat!).
+    public var hasAnyActiveProcessing: Bool {
+        if processingMode != .stockOff { return true }
+        if dynamicRangeLevel != .off { return true }
+        if abs(toneFusionRecoverHighlights) > 0.005 || abs(toneFusionLiftShadows) > 0.005 { return true }
+        if abs(dualExposureHighlights) > 0.005 || abs(dualExposureShadows) > 0.005 { return true }
+        if style.hasActiveEffect || grading.hasActiveEffect { return true }
+        if beauty.hasActiveEffect || portrait.isEnabled { return true }
+        if !activeLUTs.isEmpty { return true }
+        return false
+    }
+
+    /// 100% pure native stock iPhone Camera baseline — ZERO filters, ZERO shaders, ZERO heat.
+    public static var stockDefault: AGRenderConfiguration {
+        var cfg = AGRenderConfiguration()
+        cfg.processingMode = .stockOff
+        cfg.processingIntensity = 0.0
+        cfg.dynamicRangeLevel = .off
+        cfg.hdrLevel = .off
+        cfg.style.look = .agNeutral
+        cfg.style.lookIntensity = 0.0
+        cfg.style.texturePreset = .standard
+        cfg.style.textureIntensity = 0.0
+        cfg.beauty.isEnabled = false
+        cfg.portrait.isEnabled = false
+        cfg.activeLUTs = []
+        return cfg
+    }
 
     /// Neutral baseline matching minimal modification (AG Pure / Process Zero default).
     public static var pureBaseline: AGRenderConfiguration {
@@ -620,10 +675,10 @@ public struct AGFilmRecipe: Identifiable, Codable, Equatable, Sendable {
 }
 
 public struct AGOverlaySettings: Codable, Equatable, Sendable {
-    public var gridMode: AGGridMode = .thirds
+    public var gridMode: AGGridMode = .off
     public var showHistogram: Bool = false
-    public var showDualExposureSliders: Bool = true
-    public var showLevel: Bool = true
+    public var showDualExposureSliders: Bool = false
+    public var showLevel: Bool = false
     public var showZebra: Bool = false
     public var zebraThreshold: Double = 0.92
     public var showClippingWarnings: Bool = false

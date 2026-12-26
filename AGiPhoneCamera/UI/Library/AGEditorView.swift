@@ -8,22 +8,16 @@ public struct AGEditorView: View {
     public let item: AGVaultItem
     @State private var recipe: AGRenderConfiguration
     @State private var geometry = AGCropGeometry()
+    @State private var previewSourceCI: CIImage?
     @State private var previewImage: UIImage?
+    @State private var originalPreviewImage: UIImage?
     @State private var showingOriginal = false
     @State private var showMetadata = false
     @State private var tab = 0
-    @State private var exportFormat: AGExportFormat = .heif
     @State private var rating: Int
     @State private var statusMessage: String?
-
-    private var sourceCI: CIImage? {
-        let origURL = appState.library.urlForOriginal(item)
-        if let rawURL = appState.library.urlForRAW(item),
-           let dev = appState.rawEngine.developRAW(url: rawURL, settings: .forNatural(intensity: recipe.processingIntensity)) {
-            return dev
-        }
-        return CIImage(contentsOf: origURL) ?? CIImage(contentsOf: appState.library.urlForRendered(item))
-    }
+    @State private var isUnlockingStyles3 = false
+    @State private var renderTask: Task<Void, Never>?
 
     public init(item: AGVaultItem) {
         self.item = item
@@ -37,7 +31,7 @@ public struct AGEditorView: View {
                 // Canvas
                 ZStack {
                     Color.black
-                    if let ui = showingOriginal ? UIImage(contentsOfFile: appState.library.urlForOriginal(item).path) : previewImage {
+                    if let ui = showingOriginal ? originalPreviewImage : previewImage {
                         Image(uiImage: ui)
                             .resizable()
                             .scaledToFit()
@@ -54,26 +48,52 @@ public struct AGEditorView: View {
                             .padding(12)
                     }
                 }
-                .frame(maxHeight: 390)
+                .frame(maxHeight: 360)
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { _ in showingOriginal = true }
                         .onEnded { _ in showingOriginal = false }
                 )
 
-                // Rating / Favorite / Info bar
-                HStack {
-                    ForEach(1...5, id: \.self) { star in
-                        Button {
-                            rating = (rating == star) ? 0 : star
-                            appState.library.updateRating(id: item.id, rating: rating)
-                        } label: {
-                            Image(systemName: star <= rating ? "star.fill" : "star")
-                                .foregroundStyle(AGTheme.amber)
-                                .font(.caption)
+                // Prominent One-Tap Styles 3 Unlock + Rating / Favorite / EXIF bar
+                HStack(spacing: 8) {
+                    Button {
+                        unlockInApplePhotos()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isUnlockingStyles3 {
+                                ProgressView().scaleEffect(0.7).tint(.black)
+                            } else {
+                                Image(systemName: "sparkles")
+                            }
+                            Text("Unlock Styles 3 (Photos)")
+                                .font(.system(size: 11, weight: .bold))
                         }
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 11).padding(.vertical, 6)
+                        .background(AGTheme.amber, in: Capsule())
                     }
+                    .disabled(isUnlockingStyles3)
+
                     Spacer()
+
+                    Button {
+                        recipe.style = AGStyleSettings()
+                        recipe.style.look = .agNeutral
+                        recipe.style.lookIntensity = 0
+                        recipe.grading = AGColorGradingSettings()
+                        recipe.beauty.reset()
+                        recipe.processingMode = .stockOff
+                        recipe.dynamicRangeLevel = .off
+                        recipe.dualExposureHighlights = 0
+                        recipe.dualExposureShadows = 0
+                        statusMessage = "Reset all edits on this photo."
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.subheadline)
+                            .foregroundStyle(AGTheme.bone)
+                    }
+
                     Button {
                         appState.library.toggleFavorite(id: item.id)
                     } label: {
@@ -81,12 +101,11 @@ public struct AGEditorView: View {
                             .foregroundStyle(item.isFavorite ? .red : AGTheme.bone)
                     }
                     Button { showMetadata.toggle() } label: {
-                        Label("EXIF", systemImage: "info.circle")
-                            .font(.caption.bold())
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(AGTheme.bone)
                     }
-                    .foregroundStyle(AGTheme.bone)
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 14)
 
                 Picker("Edit", selection: $tab) {
                     Text("Tone").tag(0)
@@ -116,6 +135,9 @@ public struct AGEditorView: View {
                     Text(msg)
                         .font(.caption)
                         .foregroundStyle(AGTheme.okGreen)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 4)
                 }
             }
             .background(AGTheme.obsidian)
@@ -126,11 +148,6 @@ public struct AGEditorView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu("Save") {
                         Button("Save Non-Destructive Edit") { saveEdit() }
-                        Button {
-                            unlockInApplePhotos()
-                        } label: {
-                            Label("Unlock in Apple Photos (Styles 3)", systemImage: "sparkles")
-                        }
                         Divider()
                         ForEach(AGExportFormat.allCases) { fmt in
                             Button("Export \(fmt.rawValue) to Photos") { exportToPhotos(format: fmt) }
@@ -139,9 +156,10 @@ public struct AGEditorView: View {
                     .foregroundStyle(AGTheme.amber)
                 }
             }
-            .onAppear { rerender() }
-            .onChange(of: recipe) { _, _ in rerender() }
-            .onChange(of: geometry) { _, _ in rerender() }
+            .task { await loadPreviewSource() }
+            .onChange(of: recipe) { _, _ in scheduleRerender() }
+            .onChange(of: geometry) { _, _ in scheduleRerender() }
+            .onDisappear { renderTask?.cancel() }
             .sheet(isPresented: $showMetadata) {
                 NavigationStack {
                     List {
@@ -180,6 +198,22 @@ public struct AGEditorView: View {
 
     private var skinControls: some View {
         VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                ForEach(AGFaceRetouchPreset.allCases) { preset in
+                    let active = recipe.beauty.retouchPreset == preset && (preset != .off || !recipe.beauty.isEnabled)
+                    Button {
+                        recipe.beauty.apply(preset: preset)
+                        AGHaptics.detent()
+                    } label: {
+                        Text(preset.rawValue)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(active ? .black : AGTheme.bone)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(active ? AGTheme.amber : AGTheme.surfaceElevated, in: Capsule())
+                    }
+                }
+            }
             Toggle("Enable Skin Engine", isOn: $recipe.beauty.isEnabled).tint(AGTheme.amber)
             AGLabeledSlider(title: "Skin Smoothing", value: $recipe.beauty.skinSmoothing, range: 0...1)
             AGLabeledSlider(title: "Texture (Pores)", value: $recipe.beauty.skinTexture, range: 0...1)
@@ -238,26 +272,122 @@ public struct AGEditorView: View {
         }
     }
 
-    private func rerender() {
-        guard let src = sourceCI else { return }
-        let out = appState.editor.renderEdited(originalImage: src, configuration: recipe, geometry: geometry)
-        if let cg = appState.renderer.renderToCGImage(out) {
-            previewImage = UIImage(cgImage: cg)
+    private func loadFullSourceCI() -> CIImage? {
+        let origURL = appState.library.urlForOriginal(item)
+        if let rawURL = appState.library.urlForRAW(item),
+           let dev = appState.rawEngine.developRAW(url: rawURL, settings: .forNatural(intensity: recipe.processingIntensity)) {
+            return dev
+        }
+        return CIImage(contentsOf: origURL) ?? CIImage(contentsOf: appState.library.urlForRendered(item))
+    }
+
+    private func loadPreviewSource() async {
+        let origURL = appState.library.urlForOriginal(item)
+        let renderedURL = appState.library.urlForRendered(item)
+        let rawURL = appState.library.urlForRAW(item)
+        let rawEngine = appState.rawEngine
+        let rend = appState.renderer
+        let intensity = recipe.processingIntensity
+
+        let loaded: (CIImage, UIImage?)? = await Task.detached(priority: .userInitiated) {
+            autoreleasepool {
+                let full: CIImage?
+                if let rawURL,
+                   let dev = rawEngine.developRAW(url: rawURL, settings: .forNatural(intensity: intensity)) {
+                    full = dev
+                } else {
+                    full = CIImage(contentsOf: origURL) ?? CIImage(contentsOf: renderedURL)
+                }
+                guard let full else { return nil }
+                // Downscale preview once to max 1280px so editor sliders stay fast & cool!
+                let maxEdge = max(full.extent.width, full.extent.height)
+                let scaled: CIImage
+                if maxEdge > 1280 {
+                    let s = 1280.0 / maxEdge
+                    scaled = full.transformed(by: CGAffineTransform(scaleX: s, y: s))
+                } else {
+                    scaled = full
+                }
+                let origUI = rend.renderToCGImage(scaled).map { UIImage(cgImage: $0) }
+                return (scaled, origUI)
+            }
+        }.value
+
+        if let loaded {
+            previewSourceCI = loaded.0
+            originalPreviewImage = loaded.1
+            previewImage = loaded.1
+            scheduleRerender()
+        }
+    }
+
+    private func scheduleRerender() {
+        renderTask?.cancel()
+        guard let src = previewSourceCI else { return }
+        let currentRecipe = recipe
+        let currentGeo = geometry
+        let editor = appState.editor
+        let rend = appState.renderer
+
+        renderTask = Task.detached(priority: .userInitiated) {
+            try? await Task.sleep(nanoseconds: 45_000_000) // Debounce slider drag
+            if Task.isCancelled { return }
+            let rendered: UIImage? = autoreleasepool {
+                let out = editor.renderEdited(originalImage: src, configuration: currentRecipe, geometry: currentGeo)
+                return rend.renderToCGImage(out).map { UIImage(cgImage: $0) }
+            }
+            if !Task.isCancelled, let rendered {
+                await MainActor.run {
+                    self.previewImage = rendered
+                }
+            }
         }
     }
 
     private func saveEdit() {
-        guard let src = sourceCI,
-              let data = appState.editor.exportData(originalImage: src, configuration: recipe, geometry: geometry, format: .heif) else { return }
-        appState.library.updateRecipe(id: item.id, recipe: recipe, updatedRenderedData: data)
-        statusMessage = "Saved non-destructive edit (original preserved)."
-        AGHaptics.success()
+        statusMessage = "Saving full-resolution edit..."
+        let origURL = appState.library.urlForOriginal(item)
+        let renderedURL = appState.library.urlForRendered(item)
+        let rawURL = appState.library.urlForRAW(item)
+        let currentRecipe = recipe
+        let currentGeo = geometry
+        let itemID = item.id
+        let rawEngine = appState.rawEngine
+        let editor = appState.editor
+
+        Task.detached(priority: .userInitiated) {
+            let data: Data? = autoreleasepool {
+                let src: CIImage?
+                if let rawURL,
+                   let dev = rawEngine.developRAW(url: rawURL, settings: .forNatural(intensity: currentRecipe.processingIntensity)) {
+                    src = dev
+                } else {
+                    src = CIImage(contentsOf: origURL) ?? CIImage(contentsOf: renderedURL)
+                }
+                guard let src else { return nil }
+                return editor.exportData(originalImage: src, configuration: currentRecipe, geometry: currentGeo, format: .heif)
+            }
+            await MainActor.run {
+                guard let data else {
+                    statusMessage = "Failed to render edit."
+                    return
+                }
+                appState.library.updateRecipe(id: itemID, recipe: currentRecipe, updatedRenderedData: data)
+                statusMessage = "Saved non-destructive edit (original preserved)."
+                AGHaptics.success()
+            }
+        }
     }
 
     private func exportToPhotos(format: AGExportFormat) {
-        guard let src = sourceCI,
-              let data = appState.editor.exportData(originalImage: src, configuration: recipe, geometry: geometry, format: format) else { return }
+        statusMessage = "Exporting \(format.rawValue)..."
         Task {
+            let src = loadFullSourceCI()
+            guard let src,
+                  let data = appState.editor.exportData(originalImage: src, configuration: recipe, geometry: geometry, format: format) else {
+                statusMessage = "Export failed."
+                return
+            }
             _ = await appState.library.saveCapture(
                 renderedData: data,
                 originalData: data,
@@ -275,9 +405,11 @@ public struct AGEditorView: View {
     }
 
     private func unlockInApplePhotos() {
-        statusMessage = "Patching ISO-BMFF graph for iOS 27 Styles 3..."
+        isUnlockingStyles3 = true
+        statusMessage = "Unlocking iOS 27 Styles 3 (Soft Skin / Texture / Grain)..."
         Task {
             let msg = await appState.unlockStyles3ForVaultItem(item)
+            isUnlockingStyles3 = false
             statusMessage = msg
         }
     }

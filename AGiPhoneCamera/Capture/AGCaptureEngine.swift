@@ -54,7 +54,8 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         flashMode: AGFlashMode,
         livePhoto: Bool,
         zeroShutterLag: Bool,
-        enableDepth: Bool
+        enableDepth: Bool,
+        embedSemanticMattes: Bool = false
     ) async throws -> AGCapturedFrameData {
         var resolvedFormat = format
         var fellBack = false
@@ -124,9 +125,14 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         // Quality prioritization
         settings.photoQualityPrioritization = zeroShutterLag && !format.isRAW ? .speed : photoOutput.maxPhotoQualityPrioritization
 
-        // Depth & semantic mattes
-        if enableDepth && photoOutput.isDepthDataDeliverySupported && photoOutput.isDepthDataDeliveryEnabled {
-            settings.isDepthDataDeliveryEnabled = true
+        // Depth & semantic mattes (critical: embed semantic mattes even outside Portrait mode
+        // when Styles 3 Photos unlock is enabled on HEIF so Apple Photos gets real skin/face/hair mattes!
+        // Never request semantic mattes on RAW/JPEG settings to avoid AVFoundation exceptions.)
+        let allowMattes = !resolvedFormat.isRAW && resolvedFormat != .jpeg
+        if allowMattes && (enableDepth || embedSemanticMattes) {
+            if enableDepth && photoOutput.isDepthDataDeliverySupported && photoOutput.isDepthDataDeliveryEnabled {
+                settings.isDepthDataDeliveryEnabled = true
+            }
             let mattes = photoOutput.enabledSemanticSegmentationMatteTypes
             if !mattes.isEmpty {
                 settings.enabledSemanticSegmentationMatteTypes = mattes

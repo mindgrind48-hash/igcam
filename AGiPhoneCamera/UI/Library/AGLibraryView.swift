@@ -1,4 +1,5 @@
 import SwiftUI
+import ImageIO
 
 public struct AGLibraryView: View {
     @EnvironmentObject private var appState: AppState
@@ -30,7 +31,7 @@ public struct AGLibraryView: View {
                     ContentUnavailableView(
                         "No Captures Yet",
                         systemImage: "photo.on.rectangle.angled",
-                        description: Text("Photos captured in AG iPhone Camera are preserved with untouched originals and non-destructive recipes.")
+                        description: Text("Photos captured in igcam are preserved with untouched originals and non-destructive recipes.")
                     )
                 } else {
                     ScrollView {
@@ -40,18 +41,13 @@ public struct AGLibraryView: View {
                                     selectedItem = item
                                 } label: {
                                     ZStack(alignment: .topTrailing) {
-                                        if let img = appState.library.loadThumbnail(for: item, maxDimension: 260) {
-                                            Image(uiImage: img)
-                                                .resizable()
-                                                .scaledToFill()
-                                                .frame(height: 120)
-                                                .clipped()
-                                        } else {
-                                            Rectangle().fill(AGTheme.surfaceElevated).frame(height: 120)
-                                        }
+                                        IGAsyncThumbnailView(url: appState.library.urlForRendered(item))
+                                            .frame(height: 120)
+                                            .clipped()
 
                                         HStack(spacing: 3) {
                                             if item.isRAW { badge("RAW", color: AGTheme.amber) }
+                                            if item.groupLabel?.contains("Styles 3") == true { badge("S3", color: .cyan) }
                                             if item.isLivePhoto { badge("LIVE", color: .white) }
                                             if item.isFavorite {
                                                 Image(systemName: "heart.fill")
@@ -69,7 +65,7 @@ public struct AGLibraryView: View {
                 }
             }
             .searchable(text: $searchText, prompt: "Search lens, look, mode")
-            .navigationTitle("AG Library")
+            .navigationTitle("igcam Library")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("Done") { dismiss() } }
             }
@@ -89,5 +85,53 @@ public struct AGLibraryView: View {
             .foregroundStyle(.black)
             .padding(.horizontal, 4).padding(.vertical, 2)
             .background(color, in: RoundedRectangle(cornerRadius: 3))
+    }
+}
+
+/// Fast memory-safe thumbnail loader using `CGImageSourceCreateThumbnailAtIndex`
+/// so opening the Library NEVER decodes full 48MP/18MP bitmaps into RAM!
+private struct IGAsyncThumbnailView: View {
+    let url: URL
+    @State private var image: UIImage?
+
+    private static let cache: NSCache<NSURL, UIImage> = {
+        let c = NSCache<NSURL, UIImage>()
+        c.countLimit = 180
+        return c
+    }()
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Rectangle().fill(AGTheme.surfaceElevated)
+            }
+        }
+        .task(id: url) {
+            if let cached = Self.cache.object(forKey: url as NSURL) {
+                image = cached
+                return
+            }
+            let targetURL = url
+            let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+                autoreleasepool {
+                    guard let src = CGImageSourceCreateWithURL(targetURL as CFURL, nil) else { return nil }
+                    let opts: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 300
+                    ]
+                    guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+                    return UIImage(cgImage: cg)
+                }
+            }.value
+            if let decoded {
+                Self.cache.setObject(decoded, forKey: targetURL as NSURL)
+                image = decoded
+            }
+        }
     }
 }

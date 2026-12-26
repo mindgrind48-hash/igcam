@@ -3,8 +3,12 @@ import Combine
 
 @MainActor
 public final class AGSettingsStore: ObservableObject {
-    @Published public var renderConfig: AGRenderConfiguration = .naturalDefault
+    /// Default launch state = 100% pure stock iPhone Camera (zero filters, zero GPU shader heat!).
+    @Published public var renderConfig: AGRenderConfiguration = .stockDefault
     @Published public var overlays: AGOverlaySettings = AGOverlaySettings()
+    /// When OFF (default), every fresh app launch opens like the stock iPhone Camera.
+    /// When ON, remembers your last saved filters, styles, beauty, and feature toggles.
+    @Published public var persistSettingsAcrossLaunches: Bool = false
     @Published public var captureFormat: AGCaptureFormat = .heif
     @Published public var aspectRatio: AGAspectRatio = .fourThree
     @Published public var resolution: AGResolutionPreference = .balanced24MP
@@ -18,7 +22,7 @@ public final class AGSettingsStore: ObservableObject {
     @Published public var autoUnlockStyles3OnSave: Bool = false
     @Published public var useZeroShutterLag: Bool = true
     @Published public var astroMaxSeconds: Double = 24.0
-    @Published public var topShotEnabled: Bool = true
+    @Published public var topShotEnabled: Bool = false
     @Published public var intervalometerSeconds: Double = 3.0
     @Published public var intervalometerCount: Int = 5
     @Published public var exposureBracketCount: Int = 3
@@ -41,6 +45,19 @@ public final class AGSettingsStore: ObservableObject {
     private let recipesKey = "ag.savedRecipes.v1"
     private let presetsKey = "ag.cameraPresets.v1"
     private let configKey = "ag.lastRenderConfig.v1"
+    private let persistKey = "ig.persistSettingsAcrossLaunches.v1"
+    private let overlaysKey = "ig.savedOverlays.v1"
+    private let styles3Key = "ig.autoUnlockStyles3.v1"
+
+    /// True ONLY when live viewfinder needs GPU Core Image / Metal shaders.
+    /// When false, camera uses Apple's native hardware `AVCaptureVideoPreviewLayer` (ice-cold, 60fps!).
+    public var needsGPUViewfinder: Bool {
+        renderConfig.hasAnyActiveProcessing ||
+        overlays.showZebra ||
+        overlays.showFocusPeaking ||
+        overlays.showClippingWarnings ||
+        overlays.showFocusLoupe
+    }
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -49,10 +66,10 @@ public final class AGSettingsStore: ObservableObject {
 
     public func load() {
         let decoder = JSONDecoder()
-        if let data = defaults.data(forKey: configKey),
-           let cfg = try? decoder.decode(AGRenderConfiguration.self, from: data) {
-            renderConfig = cfg
+        if defaults.object(forKey: persistKey) != nil {
+            persistSettingsAcrossLaunches = defaults.bool(forKey: persistKey)
         }
+        // Saved user recipes & camera presets are always loaded so your library is never lost.
         if let data = defaults.data(forKey: recipesKey),
            let recipes = try? decoder.decode([AGFilmRecipe].self, from: data) {
             savedRecipes = recipes
@@ -65,12 +82,37 @@ public final class AGSettingsStore: ObservableObject {
             hapticsEnabled = defaults.bool(forKey: "ag.hapticsEnabled")
             AGHaptics.isEnabled = hapticsEnabled
         }
+
+        // Only restore filters, beauty, overlays & feature toggles if user opted into "Remember Settings Next Launch".
+        if persistSettingsAcrossLaunches {
+            if let data = defaults.data(forKey: configKey),
+               let cfg = try? decoder.decode(AGRenderConfiguration.self, from: data) {
+                renderConfig = cfg
+            }
+            if let data = defaults.data(forKey: overlaysKey),
+               let ov = try? decoder.decode(AGOverlaySettings.self, from: data) {
+                overlays = ov
+            }
+            if defaults.object(forKey: styles3Key) != nil {
+                autoUnlockStyles3OnSave = defaults.bool(forKey: styles3Key)
+            }
+        } else {
+            renderConfig = .stockDefault
+            overlays = AGOverlaySettings()
+        }
     }
 
     public func save() {
         let encoder = JSONEncoder()
-        if let data = try? encoder.encode(renderConfig) {
-            defaults.set(data, forKey: configKey)
+        defaults.set(persistSettingsAcrossLaunches, forKey: persistKey)
+        defaults.set(autoUnlockStyles3OnSave, forKey: styles3Key)
+        if persistSettingsAcrossLaunches {
+            if let data = try? encoder.encode(renderConfig) {
+                defaults.set(data, forKey: configKey)
+            }
+            if let data = try? encoder.encode(overlays) {
+                defaults.set(data, forKey: overlaysKey)
+            }
         }
         if let data = try? encoder.encode(savedRecipes) {
             defaults.set(data, forKey: recipesKey)
@@ -82,9 +124,61 @@ public final class AGSettingsStore: ObservableObject {
         AGHaptics.isEnabled = hapticsEnabled
     }
 
+    /// Resets ONLY filters, looks, texture, tone, grain, curves, and active LUTs back to zero.
+    public func resetFiltersAndStyles() {
+        renderConfig.processingMode = .stockOff
+        renderConfig.processingIntensity = 0.0
+        renderConfig.dynamicRangeLevel = .off
+        renderConfig.hdrLevel = .off
+        renderConfig.toneFusionRecoverHighlights = 0.0
+        renderConfig.toneFusionLiftShadows = 0.0
+        renderConfig.dualExposureHighlights = 0.0
+        renderConfig.dualExposureShadows = 0.0
+        renderConfig.style = AGStyleSettings()
+        renderConfig.style.look = .agNeutral
+        renderConfig.style.lookIntensity = 0.0
+        renderConfig.style.texturePreset = .standard
+        renderConfig.style.textureIntensity = 0.0
+        renderConfig.grading = AGColorGradingSettings()
+        renderConfig.activeLUTs = []
+        save()
+    }
+
+    /// Resets ONLY GCam Face Retouching / Skin Engine back to Off.
+    public func resetBeauty() {
+        renderConfig.beauty.reset()
+        save()
+    }
+
+    /// Resets EVERY camera setting, filter, beauty toggle, overlay, and saved launch config to stock default.
+    public func resetAllToStockDefaults() {
+        renderConfig = .stockDefault
+        overlays = AGOverlaySettings()
+        captureFormat = .heif
+        aspectRatio = .fourThree
+        resolution = .balanced24MP
+        livePhotoEnabled = false
+        timerSeconds = 0
+        mirrorFrontCamera = true
+        previewFitMode = .fit
+        centerStage = IGCenterStageSettings()
+        autoUnlockStyles3OnSave = false
+        persistSettingsAcrossLaunches = false
+        useZeroShutterLag = true
+        topShotEnabled = false
+        defaults.removeObject(forKey: configKey)
+        defaults.removeObject(forKey: overlaysKey)
+        defaults.removeObject(forKey: styles3Key)
+        defaults.set(false, forKey: persistKey)
+        save()
+    }
+
     public func applyProcessingMode(_ mode: AGProcessingMode) {
         renderConfig.processingMode = mode
         switch mode {
+        case .stockOff:
+            resetFiltersAndStyles()
+            return
         case .pure:
             renderConfig.processingIntensity = 0.0
             renderConfig.dynamicRangeLevel = .off

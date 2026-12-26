@@ -11,6 +11,48 @@ public struct AGSettingsView: View {
     public var body: some View {
         NavigationStack {
             List {
+                Section("iPhone 18 Pro Max Styles 3 (Apple Photos)") {
+                    Toggle("Auto-Unlock Styles 3 on Save", isOn: $settings.autoUnlockStyles3OnSave)
+                        .tint(AGTheme.amber)
+                        .onChange(of: settings.autoUnlockStyles3OnSave) { _, _ in settings.save() }
+                    if let last = appState.lastStyles3Status {
+                        LabeledContent("Last Status", value: last)
+                    }
+                    Text("Keeps Apple's REAL native HEIC + HDR gain map + skin/face mattes and patches via StylePortCore (MITNC-1.0, nathanatgit/Shalielie) so iOS 27 Photos opens Soft Skin, Glow, Film & Grain! Originals stay backed up.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+
+                Section("Startup, Reset & Modular Toggles (OFF = 0 GPU Load)") {
+                    Toggle("Remember Settings Next Launch", isOn: $settings.persistSettingsAcrossLaunches)
+                        .tint(AGTheme.amber)
+                        .onChange(of: settings.persistSettingsAcrossLaunches) { _, _ in settings.save() }
+                    Toggle("GCam Dual Exposure Sliders", isOn: $settings.overlays.showDualExposureSliders)
+                        .tint(AGTheme.amber)
+                    Toggle("Live Histogram (CPU Scan)", isOn: $settings.overlays.showHistogram)
+                        .tint(AGTheme.amber)
+                    Toggle("Gyro Horizon Level", isOn: $settings.overlays.showLevel)
+                        .tint(AGTheme.amber)
+                    Button("Reset Filters & Styles Only") {
+                        settings.resetFiltersAndStyles()
+                        appState.syncSubsystemPowerStates()
+                        AGHaptics.detent()
+                    }
+                    .foregroundStyle(AGTheme.amber)
+                    Button("Reset Skin / Beauty Only") {
+                        settings.resetBeauty()
+                        appState.syncSubsystemPowerStates()
+                        AGHaptics.detent()
+                    }
+                    .foregroundStyle(AGTheme.amber)
+                    Button(role: .destructive) {
+                        settings.resetAllToStockDefaults()
+                        appState.syncSubsystemPowerStates()
+                        AGHaptics.detent()
+                    } label: {
+                        Text("Reset Whole Camera to Stock Default")
+                    }
+                }
+
                 Section("Camera & Storage") {
                     Toggle("Preserve Untouched Originals", isOn: $settings.preserveOriginals).tint(AGTheme.amber)
                     Toggle("Haptic Detents", isOn: $settings.hapticsEnabled).tint(AGTheme.amber)
@@ -22,7 +64,6 @@ public struct AGSettingsView: View {
                     Picker("Viewfinder Framing", selection: $settings.previewFitMode) {
                         ForEach(IGPreviewFitMode.allCases) { Text($0.rawValue).tag($0) }
                     }
-                    Toggle("GCam Dual Exposure Sliders", isOn: $settings.overlays.showDualExposureSliders).tint(AGTheme.amber)
                     Toggle("Zero Shutter Lag Priority", isOn: $settings.useZeroShutterLag).tint(AGTheme.amber)
                     Picker("Timer", selection: $settings.timerSeconds) {
                         Text("Off").tag(0)
@@ -33,7 +74,6 @@ public struct AGSettingsView: View {
                     Picker("Grid", selection: $settings.overlays.gridMode) {
                         ForEach(AGGridMode.allCases) { Text($0.rawValue).tag($0) }
                     }
-                    Toggle("Gyro Horizon Level", isOn: $settings.overlays.showLevel).tint(AGTheme.amber)
                 }
 
                 Section("Runtime Hardware Capability Report") {
@@ -104,13 +144,6 @@ public struct AGSettingsView: View {
                         .font(.caption2).foregroundStyle(.secondary)
                 }
 
-                Section("iOS 27 Styles 3 Bridge (StylePortCore)") {
-                    Toggle("Auto-Unlock in Apple Photos on Save", isOn: $settings.autoUnlockStyles3OnSave)
-                        .tint(AGTheme.amber)
-                    Text("Patches HEIC ISO-BMFF item graph via StylePortCore (MITNC-1.0, nathanatgit/Shalielie) so iOS 27 Photos unlocks native Styles 3 Texture & Grain sliders. Originals always stay backed up.")
-                        .font(.caption2).foregroundStyle(.secondary)
-                }
-
                 Section("GCam Astrophotography") {
                     Picker("Astro Stack Duration", selection: $settings.astroMaxSeconds) {
                         Text("8s").tag(8.0)
@@ -122,7 +155,7 @@ public struct AGSettingsView: View {
                 }
 
                 Section("About igcam") {
-                    LabeledContent("Version", value: "1.0.0 (Build 1)")
+                    LabeledContent("Version", value: "1.1.0 (Build 2)")
                     LabeledContent("Bundle ID", value: "com.mindgrind.igcam")
                     LabeledContent("Privacy", value: "100% On-Device Processing")
                     LabeledContent("StylePortCore License", value: "MITNC-1.0 (Shalielie)")

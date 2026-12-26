@@ -69,11 +69,26 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     nonisolated(unsafe) public var onVideoFrame: ((CVPixelBuffer, CMTime) -> Void)?
     public var onAudioSample: ((CMSampleBuffer) -> Void)?
     nonisolated(unsafe) public var onDepthFrame: ((AVDepthData, CMTime) -> Void)?
+    /// When false (default stock iPhone Camera mode!), CPU histogram pixel loop is completely skipped!
+    nonisolated(unsafe) public var isHistogramEnabled: Bool = false
+    /// When false (default hardware preview mode!), `videoDataOutput` callbacks return immediately with 0% GPU/CPU cost.
+    nonisolated(unsafe) public var isLiveFrameProcessingEnabled: Bool = false
+    /// Hardware preview layer (bound directly to `RotationCoordinator` for 0%-GPU-heat stock preview!).
+    public weak var attachedPreviewLayer: AVCaptureVideoPreviewLayer? {
+        didSet {
+            sessionQueue.async { [weak self] in
+                guard let self, let device = self.currentDevice else { return }
+                self.configureRotationCoordinatorLocked(for: device, position: device.position)
+            }
+        }
+    }
 
     private var activeInput: AVCaptureDeviceInput?
     private var audioInput: AVCaptureDeviceInput?
     private var currentDevice: AVCaptureDevice?
     private var isConfigured = false
+    private var isSuspendedForOverlay = false
+    private var activeDepthEnabled = false
     private let histogramAnalyzer = AGMonitoringAnalyzer(binCount: 64)
     nonisolated(unsafe) private var frameCounter = 0
     nonisolated(unsafe) private var fpsWindowStart = CFAbsoluteTimeGetCurrent()
@@ -141,7 +156,7 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             if !self.isConfigured {
                 self.configureSessionLocked(position: .back, lensID: nil)
             }
-            if !self.session.isRunning {
+            if !self.isSuspendedForOverlay && !self.session.isRunning {
                 self.session.startRunning()
             }
             let running = self.session.isRunning
@@ -161,6 +176,41 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             }
             Task { @MainActor [weak self] in
                 self?.isRunning = false
+            }
+        }
+    }
+
+    /// Pauses camera hardware & frame delivery immediately while Library, Editor, Settings, or backgrounding is active.
+    public func setSuspendedForOverlay(_ suspended: Bool) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.isSuspendedForOverlay = suspended
+            if suspended {
+                if self.session.isRunning {
+                    self.session.stopRunning()
+                }
+                Task { @MainActor [weak self] in
+                    self?.isRunning = false
+                }
+            } else {
+                if self.isConfigured && !self.session.isRunning {
+                    self.session.startRunning()
+                    let running = self.session.isRunning
+                    Task { @MainActor [weak self] in
+                        self?.isRunning = running
+                    }
+                }
+            }
+        }
+    }
+
+    /// Enables or disables the depth data stream dynamically so non-Portrait modes burn zero extra ISP/GPU power.
+    public func setDepthStreamEnabled(_ enabled: Bool) {
+        sessionQueue.async { [weak self] in
+            guard let self, self.activeDepthEnabled != enabled else { return }
+            self.activeDepthEnabled = enabled
+            if let conn = self.depthDataOutput.connection(with: .depthData) {
+                conn.isEnabled = enabled
             }
         }
     }
@@ -244,6 +294,10 @@ public final class AGCameraEngine: NSObject, ObservableObject {
                 session.addOutput(depthDataOutput)
                 depthDataOutput.isFilteringEnabled = true
                 depthDataOutput.setDelegate(self, callbackQueue: videoDataQueue)
+            }
+            if let depthConn = depthDataOutput.connection(with: .depthData) {
+                // Start disabled so plain Photo mode burns zero depth/ISP power until Portrait mode turns it on!
+                depthConn.isEnabled = activeDepthEnabled
             }
         }
 
@@ -329,43 +383,56 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         rotationObserver?.invalidate()
         rotationObserver = nil
 
-        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
+        let preview = attachedPreviewLayer
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: preview)
         rotationCoordinator = coordinator
 
-        let applyAngle: (CGFloat) -> Void = { [weak self] angle in
+        let applyAngle: (CGFloat, CGFloat) -> Void = { [weak self] captureAngle, previewAngle in
             guard let self else { return }
             let mirror = (position == .front) && self.currentMirrorFrontPreference
-            self.currentRotationAngle = angle
+            self.currentRotationAngle = captureAngle
             self.currentIsMirrored = mirror
 
             if let conn = self.videoDataOutput.connection(with: .video) {
-                if conn.isVideoRotationAngleSupported(angle) {
-                    conn.videoRotationAngle = angle
+                if conn.isVideoRotationAngleSupported(captureAngle) {
+                    conn.videoRotationAngle = captureAngle
                 }
                 if conn.isVideoMirroringSupported {
                     conn.isVideoMirrored = mirror
                 }
             }
             if let photoConn = self.photoOutput.connection(with: .video) {
-                if photoConn.isVideoRotationAngleSupported(angle) {
-                    photoConn.videoRotationAngle = angle
+                if photoConn.isVideoRotationAngleSupported(captureAngle) {
+                    photoConn.videoRotationAngle = captureAngle
                 }
                 if photoConn.isVideoMirroringSupported {
                     photoConn.isVideoMirrored = mirror
                 }
             }
+            DispatchQueue.main.async { [weak self] in
+                if let pConn = self?.attachedPreviewLayer?.connection {
+                    if pConn.isVideoRotationAngleSupported(previewAngle) {
+                        pConn.videoRotationAngle = previewAngle
+                    }
+                    if pConn.isVideoMirroringSupported {
+                        pConn.automaticallyAdjustsVideoMirroring = false
+                        pConn.isVideoMirrored = mirror
+                    }
+                }
+            }
             Task { @MainActor [weak self] in
-                self?.activeVideoRotationAngle = angle
+                self?.activeVideoRotationAngle = captureAngle
                 self?.activeIsMirrored = mirror
             }
         }
 
-        applyAngle(coordinator.videoRotationAngleForHorizonLevelCapture)
+        applyAngle(coordinator.videoRotationAngleForHorizonLevelCapture, coordinator.videoRotationAngleForHorizonLevelPreview)
 
-        rotationObserver = coordinator.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.new]) { [weak self] _, change in
-            guard let self, let angle = change.newValue else { return }
+        rotationObserver = coordinator.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.new]) { [weak self] coord, change in
+            guard let self, let capAngle = change.newValue else { return }
+            let prevAngle = coord.videoRotationAngleForHorizonLevelPreview
             self.sessionQueue.async {
-                applyAngle(angle)
+                applyAngle(capAngle, prevAngle)
             }
         }
     }
@@ -930,24 +997,34 @@ extension AGCameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptur
             Task { @MainActor [weak self] in self?.onAudioSample?(sampleBuffer) }
             return
         }
+        // Zero-overhead gate: when no GPU effect, histogram, recording, or stacking is active,
+        // skip BOTH CPU histogram pixel scanning AND frame callback dispatch completely!
+        if !isLiveFrameProcessingEnabled && !isHistogramEnabled {
+            return
+        }
+
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
-        frameCounter += 1
-        let now = CFAbsoluteTimeGetCurrent()
-        let elapsed = now - fpsWindowStart
-        if elapsed >= 0.5 {
-            let fps = Double(frameCounter) / elapsed
-            frameCounter = 0
-            fpsWindowStart = now
-            let hist = histogramAnalyzer.analyze(pixelBuffer: pixelBuffer, step: 10)
-            Task { @MainActor [weak self] in
-                self?.previewFPS = fps
-                self?.liveHistogram = hist
+        if isHistogramEnabled {
+            frameCounter += 1
+            let now = CFAbsoluteTimeGetCurrent()
+            let elapsed = now - fpsWindowStart
+            if elapsed >= 0.5 {
+                let fps = Double(frameCounter) / elapsed
+                frameCounter = 0
+                fpsWindowStart = now
+                let hist = histogramAnalyzer.analyze(pixelBuffer: pixelBuffer, step: 12)
+                Task { @MainActor [weak self] in
+                    self?.previewFPS = fps
+                    self?.liveHistogram = hist
+                }
             }
         }
 
-        onVideoFrame?(pixelBuffer, pts)
+        if isLiveFrameProcessingEnabled {
+            onVideoFrame?(pixelBuffer, pts)
+        }
     }
 
     nonisolated public func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {

@@ -4,6 +4,7 @@ public struct CameraView: View {
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var settings: AGSettingsStore
     @EnvironmentObject private var camera: AGCameraEngine
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var baseZoomFactor: CGFloat = 1.0
     @State private var showReticles = false
@@ -16,18 +17,24 @@ public struct CameraView: View {
             ZStack {
                 AGTheme.obsidian.ignoresSafeArea()
 
-                // MARK: Full Live Metal Viewfinder
+                // MARK: Adaptive Viewfinder — Hardware Zero-Heat Preview OR GPU Metal Effects Preview
                 ZStack {
-                    AGMetalView(
-                        image: appState.previewCIImage,
-                        renderer: appState.renderer,
-                        aspectRatio: settings.aspectRatio,
-                        fitMode: settings.previewFitMode,
-                        showZebra: settings.overlays.showZebra,
-                        zebraThreshold: settings.overlays.zebraThreshold,
-                        showPeaking: settings.overlays.showFocusPeaking
-                    )
-                    .ignoresSafeArea()
+                    if settings.needsGPUViewfinder || appState.isLongExposureActive || appState.isAstroCapturing || appState.isPanoramaCapturing {
+                        AGMetalView(
+                            image: appState.previewCIImage,
+                            renderer: appState.renderer,
+                            aspectRatio: settings.aspectRatio,
+                            fitMode: settings.previewFitMode,
+                            showZebra: settings.overlays.showZebra,
+                            zebraThreshold: settings.overlays.zebraThreshold,
+                            showPeaking: settings.overlays.showFocusPeaking
+                        )
+                        .ignoresSafeArea()
+                    } else {
+                        // ZERO GPU SHADER OVERHEAD: Apple native hardware compositor (ice-cold, true 60fps!)
+                        IGHardwarePreviewView(camera: camera, fitMode: settings.previewFitMode)
+                            .ignoresSafeArea()
+                    }
 
                     if !camera.isAuthorized, let msg = camera.authorizationMessage {
                         VStack(spacing: 14) {
@@ -226,6 +233,18 @@ public struct CameraView: View {
         }
         .onAppear { appState.onAppear() }
         .onDisappear { appState.onDisappear() }
+        .onChange(of: appState.showingLibrary) { _, _ in appState.syncSubsystemPowerStates() }
+        .onChange(of: appState.showingSettings) { _, _ in appState.syncSubsystemPowerStates() }
+        .onChange(of: appState.showingLUTStudio) { _, _ in appState.syncSubsystemPowerStates() }
+        .onChange(of: appState.selectedMode) { _, _ in appState.syncSubsystemPowerStates() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                appState.syncSubsystemPowerStates()
+            } else {
+                camera.setSuspendedForOverlay(true)
+                appState.motion.stop()
+            }
+        }
         .sheet(isPresented: $appState.showingLibrary) { AGLibraryView() }
         .sheet(isPresented: $appState.showingSettings) { AGSettingsView() }
         .sheet(isPresented: $appState.showingLUTStudio) { AGLUTStudioView() }
@@ -325,9 +344,26 @@ public struct CameraView: View {
                     .agGlassPill()
             }
 
+            // One-tap Reset button whenever any filter/beauty/effect is active
+            if settings.needsGPUViewfinder {
+                Button {
+                    settings.resetAllToStockDefaults()
+                    appState.syncSubsystemPowerStates()
+                    appState.showToast("Reset to Stock Camera (0 GPU load)")
+                    AGHaptics.detent()
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.black)
+                        .frame(width: 32, height: 32)
+                        .background(AGTheme.amber, in: Circle())
+                }
+            }
+
             // Live Histogram Toggle
             Button {
                 withAnimation { settings.overlays.showHistogram.toggle() }
+                appState.syncSubsystemPowerStates()
                 AGHaptics.softTap()
             } label: {
                 Image(systemName: "chart.bar.fill")
@@ -343,10 +379,21 @@ public struct CameraView: View {
 
     private var bottomDeck: some View {
         VStack(spacing: 10) {
-            // Quick Drawer Pills (Pure/Natural/HDR badge, Styles, Beauty, Pro)
-            HStack(spacing: 8) {
-                quickPill(title: settings.renderConfig.processingMode.rawValue, icon: "sparkles", drawer: .styles, active: appState.activeDrawer == .styles)
-                quickPill(title: "Styles", icon: "swatchpalette", drawer: .styles, active: appState.activeDrawer == .styles)
+            // Quick Drawer Pills (Styles 3 Photos toggle, Styles, Beauty, Pro)
+            HStack(spacing: 6) {
+                Button {
+                    settings.autoUnlockStyles3OnSave.toggle()
+                    settings.save()
+                    appState.showToast(settings.autoUnlockStyles3OnSave ? "Styles 3 Photos Unlock: ON" : "Styles 3 Photos Unlock: OFF")
+                    AGHaptics.softTap()
+                } label: {
+                    Label("S3", systemImage: "sparkles")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(settings.autoUnlockStyles3OnSave ? .black : AGTheme.bone)
+                        .padding(.horizontal, 10).padding(.vertical, 7)
+                        .agGlassPill(highlighted: settings.autoUnlockStyles3OnSave)
+                }
+                quickPill(title: "Styles", icon: "swatchpalette", drawer: .styles, active: appState.activeDrawer == .styles || settings.renderConfig.style.hasActiveEffect)
                 quickPill(title: "Beauty", icon: "face.smiling", drawer: .beauty, active: appState.activeDrawer == .beauty || settings.renderConfig.beauty.isEnabled)
                 quickPill(title: "Pro", icon: "slider.horizontal.3", drawer: .pro, active: appState.activeDrawer == .pro)
             }

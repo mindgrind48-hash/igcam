@@ -114,8 +114,13 @@ public final class AGSkinSegmentationEngine: @unchecked Sendable {
         } else if !faceOvals.isEmpty {
             baseMask = renderFaceMask(includeOvals: faceOvals, excludePolygons: protected, size: size)
         } else {
-            // Fallback: YCbCr skin-tone probability map when no face bounding box is detected
-            baseMask = Self.buildChromaSkinProbabilityMask(from: CIImage(cgImage: cgImage), renderer: renderer)
+            // Fallback: YCbCr skin-tone probability map when no face bounding box is detected.
+            // Never instantiate a brand-new AGMetalRenderer per frame (massive GPU/memory leak!).
+            if let renderer {
+                baseMask = Self.buildChromaSkinProbabilityMask(from: CIImage(cgImage: cgImage), renderer: renderer)
+            } else {
+                baseMask = nil
+            }
         }
 
         return AGDetectedFaceRegions(
@@ -127,19 +132,36 @@ public final class AGSkinSegmentationEngine: @unchecked Sendable {
         )
     }
 
-    /// Generates a deterministic grayscale skin-probability mask directly from RGB pixel values (used as refinement & fallback).
+    /// Generates a deterministic grayscale skin-probability mask directly from RGB pixel values.
+    /// IMPORTANT: Pass a shared `renderer` in hot paths; defaults to a lightweight static fallback context
+    /// so we NEVER allocate a new `MTLDevice`/`CIContext` per frame!
+    private static let fallbackCIContext = CIContext(options: [.cacheIntermediates: false])
+
     public static func buildChromaSkinProbabilityMask(from input: CIImage, renderer: AGMetalRenderer? = nil) -> CIImage? {
-        let rend = renderer ?? AGMetalRenderer()
         let bounds = input.extent.integral
-        guard let rendered = rend.renderToRGBA8(input, extent: bounds) else { return nil }
-        let w = rendered.width
-        let h = rendered.height
+        let w = Int(bounds.width)
+        let h = Int(bounds.height)
+        guard w > 0, h > 0 else { return nil }
+
+        let bytes: [UInt8]
+        if let renderer, let rendered = renderer.renderToRGBA8(input, extent: bounds) {
+            bytes = rendered.bytes
+        } else {
+            var buf = [UInt8](repeating: 0, count: w * h * 4)
+            let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            buf.withUnsafeMutableBytes { ptr in
+                guard let base = ptr.baseAddress else { return }
+                fallbackCIContext.render(input, toBitmap: base, rowBytes: w * 4, bounds: bounds, format: .RGBA8, colorSpace: cs)
+            }
+            bytes = buf
+        }
+
         var mask = [UInt8](repeating: 0, count: w * h)
         for i in 0..<(w * h) {
             let off = i * 4
-            let r = Double(rendered.bytes[off]) / 255.0
-            let g = Double(rendered.bytes[off + 1]) / 255.0
-            let b = Double(rendered.bytes[off + 2]) / 255.0
+            let r = Double(bytes[off]) / 255.0
+            let g = Double(bytes[off + 1]) / 255.0
+            let b = Double(bytes[off + 2]) / 255.0
             let p = AGMath.skinToneProbability(r: r, g: g, b: b)
             mask[i] = UInt8(AGMath.clamp((p * 255.0).rounded(), min: 0, max: 255))
         }

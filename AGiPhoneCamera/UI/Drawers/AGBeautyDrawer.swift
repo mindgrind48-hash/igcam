@@ -70,9 +70,10 @@ public struct AGBeautyDrawer: View {
                 .tint(AGTheme.amber)
 
                 Button("Reset") {
-                    settings.renderConfig.beauty.reset()
+                    settings.resetBeauty()
+                    appState.syncSubsystemPowerStates()
+                    appState.showToast("Skin engine off")
                     AGHaptics.softTap()
-                    settings.save()
                 }
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(AGTheme.amber)

@@ -52,10 +52,20 @@ public final class AppState: ObservableObject {
     @Published public var lastFrontResolutionNote: String? = nil
     @Published public var lastStyles3Status: String? = nil
 
-    private var frameProcessingBusy = false
-    private var frameCountForVision = 0
-    private var cachedSkinMask: CIImage?
-    private var cachedDepthMap: CIImage?
+    private let previewQueue = DispatchQueue(label: "com.mindgrind.igcam.preview", qos: .userInteractive)
+    private let visionQueue = DispatchQueue(label: "com.mindgrind.igcam.vision", qos: .utility)
+    nonisolated(unsafe) private var isPreviewBusy = false
+    nonisolated(unsafe) private var isVisionBusy = false
+    nonisolated(unsafe) private var lastVisionTimestamp: CFAbsoluteTime = 0
+    nonisolated(unsafe) private var latestConfigSnapshot: AGRenderConfiguration = .stockDefault
+    nonisolated(unsafe) private var latestThermalSnapshot: ProcessInfo.ThermalState = .nominal
+    nonisolated(unsafe) private var isBeforeAfterSnapshot = false
+    nonisolated(unsafe) private var cachedSkinMaskSafe: CIImage?
+    nonisolated(unsafe) private var cachedDepthMapSafe: CIImage?
+    nonisolated(unsafe) private var activeLiveCaptureStacking = false
+    nonisolated(unsafe) private var activeVideoRecording = false
+    private var configCancellables: Set<AnyCancellable> = []
+
     private var longExposureFrames: [CIImage] = []
     private var longExposureStart: Date?
     private var astroFrames: [CIImage] = []
@@ -77,10 +87,11 @@ public final class AppState: ObservableObject {
         self.captureEngine = AGCaptureEngine(photoOutput: self.camera.photoOutput)
         self.availableLUTs = lut.loadLibrary()
         wireCallbacks()
+        syncSubsystemPowerStates()
     }
 
     public func onAppear() {
-        motion.start()
+        syncSubsystemPowerStates()
         Task {
             await camera.requestPermissionsAndStart()
         }
@@ -88,16 +99,63 @@ public final class AppState: ObservableObject {
 
     public func onDisappear() {
         motion.stop()
+        camera.isLiveFrameProcessingEnabled = false
+        camera.isHistogramEnabled = false
         camera.stopSession()
     }
 
+    /// STRICT POWER & GPU GATE: Every module that is OFF consumes ZERO GPU/CPU/ISP/CoreMotion resources.
+    public func syncSubsystemPowerStates() {
+        let overlayOpen = showingLibrary || showingSettings || showingLUTStudio
+        camera.setSuspendedForOverlay(overlayOpen)
+
+        // CoreMotion only runs when Horizon Level is toggled ON or in Astro mode (never on stock idle!)
+        if !overlayOpen && (settings.overlays.showLevel || selectedMode == .astro) {
+            motion.start()
+        } else {
+            motion.stop()
+        }
+
+        // Depth stream only runs in Portrait mode or when computational Portrait blur is enabled
+        let needsDepth = !overlayOpen && (selectedMode == .portrait || settings.renderConfig.portrait.isEnabled)
+        camera.setDepthStreamEnabled(needsDepth)
+
+        // CPU Histogram YUV scan only runs when Histogram toggle is ON
+        camera.isHistogramEnabled = !overlayOpen && settings.overlays.showHistogram
+
+        // Live GPU preview frame pipeline ONLY runs when at least one effect/overlay/recording/stack needs pixels!
+        let needsStack = isLongExposureActive || isAstroCapturing || isPanoramaCapturing || videoEngine.isRecording
+        activeLiveCaptureStacking = isLongExposureActive || isAstroCapturing || isPanoramaCapturing
+        activeVideoRecording = videoEngine.isRecording
+        let needsGPU = !overlayOpen && (settings.needsGPUViewfinder || needsStack)
+        camera.isLiveFrameProcessingEnabled = needsGPU
+
+        // Push lightweight immutable snapshots for the background preview queue
+        latestConfigSnapshot = settings.renderConfig
+        latestThermalSnapshot = camera.thermalState
+        isBeforeAfterSnapshot = isBeforeAfterComparing
+
+        if !needsGPU {
+            cachedSkinMaskSafe = nil
+            previewCIImage = nil
+        }
+    }
+
     private func wireCallbacks() {
+        // Keep power states automatically in sync whenever settings change
+        settings.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncSubsystemPowerStates()
+                }
+            }
+            .store(in: &configCancellables)
+
         camera.onDepthFrame = { [weak self] depthData, _ in
             guard let self else { return }
-            let depthImg = AGPortraitEngine.depthImage(from: depthData, targetSize: CGSize(width: 540, height: 720))
-            Task { @MainActor [weak self] in
-                self?.cachedDepthMap = depthImg
-            }
+            let depthImg = AGPortraitEngine.depthImage(from: depthData, targetSize: CGSize(width: 480, height: 640))
+            self.cachedDepthMapSafe = depthImg
         }
 
         camera.onAudioSample = { [weak self] sample in
@@ -109,60 +167,91 @@ public final class AppState: ObservableObject {
 
         camera.onVideoFrame = { [weak self] pixelBuffer, pts in
             guard let self else { return }
-            // Keep video frame loop responsive & non-blocking
-            if self.videoEngine.isRecording {
+            if self.activeVideoRecording {
                 self.videoEngine.appendVideoFrame(pixelBuffer, presentationTime: pts)
             }
+            // Drop immediately if previous frame is still rendering (zero frame pileup / zero Jetsam spike!)
+            guard !self.isPreviewBusy else { return }
+            self.isPreviewBusy = true
 
-            Task { @MainActor [weak self] in
-                guard let self, !self.frameProcessingBusy else { return }
-                self.frameProcessingBusy = true
-                defer { self.frameProcessingBusy = false }
+            let config = self.latestConfigSnapshot
+            let thermal = self.latestThermalSnapshot
+            let comparing = self.isBeforeAfterSnapshot
+            let shouldAccumulate = self.activeLiveCaptureStacking
 
-                self.latestRawPixelBuffer = pixelBuffer
-                var ci = CIImage(cvPixelBuffer: pixelBuffer)
+            self.previewQueue.async { [weak self] in
+                guard let self else { return }
+                defer { self.isPreviewBusy = false }
 
-                // Thermal-aware live preview downscale when device warms up
-                let tScale = AGMetalRenderer.thermalPreviewScale(for: self.camera.thermalState)
-                if tScale < 0.99 {
-                    ci = ci.transformed(by: CGAffineTransform(scaleX: tScale, y: tScale))
-                }
+                autoreleasepool {
+                    var ci = CIImage(cvPixelBuffer: pixelBuffer)
 
-                // Periodically refresh Vision skin mask on live preview when Beauty / Soft Skin is active
-                let beautyActive = self.settings.renderConfig.beauty.hasActiveEffect ||
-                    (self.settings.renderConfig.style.texturePreset == .softSkin && self.settings.renderConfig.style.textureIntensity > 0.05)
-                if beautyActive {
-                    self.frameCountForVision += 1
-                    if self.frameCountForVision % 6 == 1,
-                       self.camera.thermalState != .critical,
-                       let cg = self.renderer.renderToCGImage(ci) {
-                        let mask = self.skinEngine.buildSkinRegions(for: cg, renderer: self.renderer).skinMask
-                        self.cachedSkinMask = mask
+                    // Cap live GPU preview to max 960px (and downscale further under heat) so A19 Pro stays cool!
+                    let maxEdge = max(ci.extent.width, ci.extent.height)
+                    let targetEdge = 960.0 * Double(AGMetalRenderer.thermalPreviewScale(for: thermal))
+                    if maxEdge > targetEdge && maxEdge > 0 {
+                        let s = CGFloat(targetEdge / maxEdge)
+                        ci = ci.transformed(by: CGAffineTransform(scaleX: s, y: s))
                     }
-                } else {
-                    self.cachedSkinMask = nil
-                }
 
-                // Long exposure / Astrophotography live frame accumulation
-                if self.isLongExposureActive {
-                    self.handleLongExposureFrame(ci)
-                }
-                if self.isAstroCapturing {
-                    self.handleAstroFrame(ci)
-                }
+                    // Throttled background Vision face/skin mask (max ~2.5 Hz at 384px — NEVER on MainActor!)
+                    let beautyActive = config.beauty.hasActiveEffect ||
+                        (config.style.texturePreset == .softSkin && config.style.textureIntensity > 0.05)
+                    if beautyActive && thermal != .critical {
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if !self.isVisionBusy && (now - self.lastVisionTimestamp) >= 0.40 {
+                            self.isVisionBusy = true
+                            self.lastVisionTimestamp = now
+                            let vScale = min(1.0, 384.0 / max(ci.extent.width, ci.extent.height, 1.0))
+                            let smallCI = ci.transformed(by: CGAffineTransform(scaleX: vScale, y: vScale))
+                            let extent = ci.extent
+                            self.visionQueue.async { [weak self] in
+                                guard let self else { return }
+                                defer { self.isVisionBusy = false }
+                                autoreleasepool {
+                                    if let cg = self.renderer.renderToCGImage(smallCI) {
+                                        let rawMask = self.skinEngine.buildSkinRegions(
+                                            for: cg,
+                                            includePersonSegmentation: false,
+                                            renderer: self.renderer
+                                        ).skinMask
+                                        if let rawMask {
+                                            let sx = extent.width / max(rawMask.extent.width, 1)
+                                            let sy = extent.height / max(rawMask.extent.height, 1)
+                                            self.cachedSkinMaskSafe = rawMask.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if !beautyActive {
+                        self.cachedSkinMaskSafe = nil
+                    }
 
-                // Render unified AG pipeline (or raw unmodified frame during Before/After compare hold)
-                if self.isBeforeAfterComparing {
-                    self.previewCIImage = ci
-                } else {
-                    let processed = self.pipeline.process(
-                        ci,
-                        configuration: self.settings.renderConfig,
-                        skinMask: self.cachedSkinMask,
-                        depthMap: self.cachedDepthMap,
-                        isFinalCapture: false
-                    )
-                    self.previewCIImage = processed
+                    if shouldAccumulate {
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            if self.isLongExposureActive { self.handleLongExposureFrame(ci) }
+                            if self.isAstroCapturing { self.handleAstroFrame(ci) }
+                        }
+                    }
+
+                    let outCI: CIImage
+                    if comparing || !config.hasAnyActiveProcessing {
+                        outCI = ci
+                    } else {
+                        outCI = self.pipeline.process(
+                            ci,
+                            configuration: config,
+                            skinMask: self.cachedSkinMaskSafe,
+                            depthMap: self.cachedDepthMapSafe,
+                            isFinalCapture: false
+                        )
+                    }
+
+                    Task { @MainActor [weak self] in
+                        self?.previewCIImage = outCI
+                    }
                 }
             }
         }
@@ -279,7 +368,8 @@ public final class AppState: ObservableObject {
                 flashMode: camera.flashMode,
                 livePhoto: settings.livePhotoEnabled,
                 zeroShutterLag: settings.useZeroShutterLag,
-                enableDepth: selectedMode == .portrait || config.portrait.isEnabled
+                enableDepth: selectedMode == .portrait || config.portrait.isEnabled,
+                embedSemanticMattes: settings.autoUnlockStyles3OnSave || config.beauty.hasActiveEffect || config.style.texturePreset == .softSkin
             )
 
             if captured.wasFallbackFromRAW, let note = captured.fallbackExplanation {
@@ -287,7 +377,59 @@ public final class AppState: ObservableObject {
                 showToast(note)
             }
 
-            // Build source CIImage preferring genuine Bayer/ProRAW DNG development for AG Pure / Natural
+            // FAST ZERO-FILTER STOCK PATH + NATIVE STYLES 3 UNLOCK:
+            // When user shoots stock HEIC with no in-app filters/beauty/actionPan/nightSight,
+            // save Apple's REAL native HEIC directly (preserving HDR gain map, MakerApple, native skin/face mattes & Styles 2!),
+            // and patch it directly with StylePortCore if `autoUnlockStyles3OnSave` is enabled!
+            let needsSoftwarePixelPipeline =
+                config.hasAnyActiveProcessing ||
+                captured.rawDNGData != nil ||
+                selectedMode == .nightSight ||
+                selectedMode == .night ||
+                selectedMode == .actionPan ||
+                (camera.activePosition == .front && settings.centerStage.upscaleFrontTo24MPIfCapped) ||
+                settings.captureFormat == .tiff ||
+                settings.captureFormat == .jpeg
+
+            if !needsSoftwarePixelPipeline, let nativeHEIC = captured.processedData {
+                var saveData = nativeHEIC
+                var s3Note = ""
+                var grpLabel: String? = nil
+                if settings.autoUnlockStyles3OnSave {
+                    do {
+                        let patched = try styles3Bridge.unlockStyles3(
+                            heicData: nativeHEIC,
+                            analyzePhoto: true,
+                            detectPeople: true,
+                            allowSDR: true
+                        )
+                        saveData = patched.data
+                        grpLabel = "Styles 3 (\(patched.modeLabel))"
+                        s3Note = " · Styles 3 Unlocked"
+                        lastStyles3Status = "OK (\(patched.modeLabel)): \(patched.textureSummary)"
+                    } catch {
+                        s3Note = " · S3 failed"
+                        lastStyles3Status = "Styles 3 error: \(error.localizedDescription)"
+                    }
+                }
+                let metaSummary = AGRAWEngine.inspectMetadata(data: nativeHEIC)
+                _ = await library.saveCapture(
+                    renderedData: saveData,
+                    originalData: nativeHEIC,
+                    rawData: nil,
+                    format: .heif,
+                    livePhotoMovieURL: captured.livePhotoMovieURL,
+                    lensLabel: camera.activePhysicalCameraName,
+                    metadata: metaSummary,
+                    recipe: config,
+                    groupLabel: grpLabel
+                )
+                showToast("Saved Native HEIF\(s3Note)")
+                AGHaptics.success()
+                return
+            }
+
+            // Build source CIImage preferring genuine Bayer/ProRAW DNG development for IG Pure / Natural
             let sourceCI: CIImage?
             let originalData: Data
             if let raw = captured.rawDNGData {
@@ -358,11 +500,19 @@ public final class AppState: ObservableObject {
                 return
             }
 
+            var s3Toast = ""
+            var groupLbl: String? = nil
             // Optional automatic Styles 3 unlock via StylePortCore (keeps untouched originalData!)
             if settings.autoUnlockStyles3OnSave && outputFormat == .heif {
-                if let patched = try? styles3Bridge.unlockStyles3FromImage(finalCI, renderer: renderer, metadata: captured.metadata) {
+                do {
+                    let patched = try styles3Bridge.unlockStyles3FromImage(finalCI, renderer: renderer, metadata: captured.metadata)
                     finalData = patched.data
-                    lastStyles3Status = "Styles 3 unlocked (\(patched.modeLabel))"
+                    groupLbl = "Styles 3 (\(patched.modeLabel))"
+                    s3Toast = " · S3"
+                    lastStyles3Status = "OK (\(patched.modeLabel)): \(patched.textureSummary)"
+                } catch {
+                    s3Toast = " · S3 err"
+                    lastStyles3Status = "Styles 3 error: \(error.localizedDescription)"
                 }
             }
 
@@ -375,10 +525,11 @@ public final class AppState: ObservableObject {
                 livePhotoMovieURL: captured.livePhotoMovieURL,
                 lensLabel: camera.activePhysicalCameraName,
                 metadata: metaSummary,
-                recipe: config
+                recipe: config,
+                groupLabel: groupLbl
             )
             let badge = captured.rawDNGData != nil ? "DNG + \(outputFormat.rawValue)" : outputFormat.rawValue
-            showToast("Saved \(badge) · \(config.processingMode.rawValue)")
+            showToast("Saved \(badge) · \(config.processingMode.rawValue)\(s3Toast)")
             AGHaptics.success()
         } catch {
             AGHaptics.error()

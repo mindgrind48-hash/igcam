@@ -6,21 +6,26 @@ import CoreImage
 /// strictly masked to skin areas while protecting eyes, eyebrows, eyelashes, lips, and hair.
 public final class AGBeautyEngine: @unchecked Sendable {
     private let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    private let textureEngine = AGTextureEngine()
 
     public init() {}
 
     public func apply(
         _ input: CIImage,
         settings: AGBeautySettings,
-        skinMask: CIImage?
+        skinMask: CIImage?,
+        isLivePreview: Bool = false
     ) -> CIImage {
         guard settings.hasActiveEffect else { return input }
         let extent = input.extent
 
-        // Effective mask defaults to a soft fallback skin-probability mask if Vision isn't pre-supplied
+        // Effective mask: during live preview NEVER fall back to a synchronous CPU pixel scan or full-white blur
+        // (avoids crashes, Jetsam spikes, and GPU stalls while Vision refreshes asynchronously in background).
         let mask: CIImage
         if let provided = skinMask {
             mask = provided.cropped(to: extent)
+        } else if isLivePreview {
+            return input
         } else {
             mask = AGSkinSegmentationEngine.buildChromaSkinProbabilityMask(from: input)?.cropped(to: extent)
                 ?? CIImage(color: .white).cropped(to: extent)
@@ -61,10 +66,9 @@ public final class AGBeautyEngine: @unchecked Sendable {
             }
         }
 
-        // 4. Subtle skin highlight glow (preserves pores and avoids washed-out plastic sheen)
-        if settings.glow > 0.005 {
-            let tex = AGTextureEngine()
-            treated = tex.applyGlowBloom(treated, intensity: settings.glow * 0.55, softness: 0.45, threshold: 0.65, warmth: 0.3)
+        // 4. Subtle skin highlight glow (reuses cached AGTextureEngine; lighter radius on live preview)
+        if settings.glow > 0.005 && !isLivePreview {
+            treated = textureEngine.applyGlowBloom(treated, intensity: settings.glow * 0.55, softness: 0.45, threshold: 0.65, warmth: 0.3)
         }
 
         // Blend strictly inside the skin mask so eyes/eyebrows/lips/hair/background stay 100% untouched

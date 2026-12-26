@@ -111,4 +111,64 @@ final class IGCamTests: XCTestCase {
         XCTAssertNotNil(Bundle.main.url(forResource: "manifest", withExtension: "json", subdirectory: "Profiles/48-12"))
         XCTAssertNotNil(Bundle.main.url(forResource: "manifest", withExtension: "json", subdirectory: "Profiles/45-15"))
     }
+
+    func testStockDefaultIsZeroOverheadPassthrough() {
+        let cfg = AGRenderConfiguration.stockDefault
+        XCTAssertEqual(cfg.processingMode, .stockOff)
+        XCTAssertFalse(cfg.hasAnyActiveProcessing)
+        XCTAssertFalse(cfg.beauty.hasActiveEffect)
+        XCTAssertFalse(cfg.style.hasActiveEffect)
+        XCTAssertFalse(cfg.grading.hasActiveEffect)
+
+        let pipeline = AGImagePipeline()
+        let src = CIImage(color: CIColor(red: 0.5, green: 0.4, blue: 0.3)).cropped(to: CGRect(x: 0, y: 0, width: 32, height: 32))
+        let out = pipeline.process(src, configuration: cfg, isFinalCapture: false)
+        XCTAssertTrue(out === src, "Stock default live preview must bypass every Core Image filter!")
+    }
+
+    func testLiveBeautyWithoutMaskDoesNotAllocateOrCrash() {
+        let beauty = AGBeautyEngine()
+        var settings = AGBeautySettings()
+        settings.apply(preset: .smooth)
+        let src = CIImage(color: CIColor(red: 0.8, green: 0.65, blue: 0.55)).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64))
+        let out = beauty.apply(src, settings: settings, skinMask: nil, isLivePreview: true)
+        XCTAssertTrue(out === src, "Live beauty must safely return input while async Vision mask computes")
+    }
+
+    @MainActor
+    func testSettingsRememberToggleAndResetAll() {
+        let suite = "igcam.test.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suite)!
+        defer { ud.removePersistentDomain(forName: suite) }
+
+        let s1 = AGSettingsStore(defaults: ud)
+        XCTAssertFalse(s1.persistSettingsAcrossLaunches)
+        XCTAssertEqual(s1.renderConfig.processingMode, .stockOff)
+        XCTAssertFalse(s1.needsGPUViewfinder)
+
+        // With Remember OFF, fresh launch reverts to pure stock camera
+        s1.renderConfig.style.look = .igMoodyCinema
+        s1.renderConfig.style.lookIntensity = 0.8
+        s1.save()
+        let s2 = AGSettingsStore(defaults: ud)
+        XCTAssertEqual(s2.renderConfig.processingMode, .stockOff)
+        XCTAssertFalse(s2.needsGPUViewfinder)
+
+        // With Remember ON, settings persist across launches
+        s2.persistSettingsAcrossLaunches = true
+        s2.applyFaceRetouchPreset(.smooth)
+        s2.autoUnlockStyles3OnSave = true
+        s2.save()
+        let s3 = AGSettingsStore(defaults: ud)
+        XCTAssertTrue(s3.persistSettingsAcrossLaunches)
+        XCTAssertTrue(s3.renderConfig.beauty.isEnabled)
+        XCTAssertTrue(s3.autoUnlockStyles3OnSave)
+
+        // Reset whole camera clears everything cleanly
+        s3.resetAllToStockDefaults()
+        XCTAssertFalse(s3.persistSettingsAcrossLaunches)
+        XCTAssertFalse(s3.renderConfig.hasAnyActiveProcessing)
+        XCTAssertFalse(s3.autoUnlockStyles3OnSave)
+        XCTAssertFalse(s3.needsGPUViewfinder)
+    }
 }

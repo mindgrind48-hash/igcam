@@ -12,15 +12,25 @@ public struct AGStylesDrawer: View {
     public var body: some View {
         VStack(spacing: 12) {
             HStack {
-                Text("AG STYLES")
+                Text("IG STYLES")
                     .font(AGTheme.readoutFont(size: 12, weight: .bold))
                     .foregroundStyle(AGTheme.amber)
                     .tracking(1.2)
                 Spacer()
-                Button("Save Recipe") { showRecipeAlert = true }
+                Button("Reset") {
+                    settings.resetFiltersAndStyles()
+                    appState.syncSubsystemPowerStates()
+                    appState.showToast("Filters off · Stock preview")
+                    AGHaptics.softTap()
+                }
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(AGTheme.amber)
+                .padding(.horizontal, 9).padding(.vertical, 5)
+                .agGlassPill()
+                Button("Save") { showRecipeAlert = true }
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(AGTheme.bone)
-                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .padding(.horizontal, 9).padding(.vertical, 5)
                     .agGlassPill()
                 Button {
                     appState.activeDrawer = nil
