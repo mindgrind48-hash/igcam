@@ -50,6 +50,7 @@ public struct AGMetalView: UIViewRepresentable {
 
     public func updateUIView(_ uiView: MTKView, context: Context) {
         context.coordinator.currentImage = image
+        context.coordinator.aspectRatio = aspectRatio
         context.coordinator.fitMode = fitMode
         context.coordinator.showZebra = showZebra
         context.coordinator.zebraThreshold = zebraThreshold
@@ -60,6 +61,7 @@ public struct AGMetalView: UIViewRepresentable {
     public final class Coordinator: NSObject, MTKViewDelegate {
         let renderer: AGMetalRenderer
         var currentImage: CIImage?
+        var aspectRatio: AGAspectRatio?
         var fitMode: IGPreviewFitMode = .fit
         var showZebra = false
         var zebraThreshold: Double = 0.92
@@ -98,13 +100,19 @@ public struct AGMetalView: UIViewRepresentable {
             }
 
             let drawableSize = view.drawableSize
-            let imgExtent = image.extent
+            var imgExtent = image.extent
             guard imgExtent.width > 0, imgExtent.height > 0 else { return }
+
+            // Bug #2 fix: apply selected aspect ratio crop directly inside live preview so it matches saved photo!
+            if let aspectRatio {
+                let crop = AGMath.aspectCropRect(for: imgExtent.size, aspectRatio: aspectRatio.ratio)
+                    .offsetBy(dx: imgExtent.origin.x, dy: imgExtent.origin.y)
+                image = image.cropped(to: crop)
+                imgExtent = image.extent
+            }
 
             let scaleX = drawableSize.width / imgExtent.width
             let scaleY = drawableSize.height / imgExtent.height
-            // `.fit` prevents severe over-zoom/cropping on square (1:1) Center Stage front sensor
-            // and 4:3/3:4 frames; `.fill` gives optional full-bleed preview.
             let scale = (fitMode == .fit) ? min(scaleX, scaleY) : max(scaleX, scaleY)
             let scaled = image.transformed(by: CGAffineTransform(translationX: -imgExtent.origin.x, y: -imgExtent.origin.y)
                 .concatenating(CGAffineTransform(scaleX: scale, y: scale)))

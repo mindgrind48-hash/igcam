@@ -303,10 +303,18 @@ public struct AGProDrawer: View {
                 HStack {
                     Picker("Res", selection: $settings.videoResolution) {
                         ForEach(AGVideoResolution.allCases) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.segmented)
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: settings.videoResolution) { _, res in
+                        camera.applyVideoColorProfile(settings.videoColorProfile, resolution: res, fps: settings.videoFPS)
+                    }
                     Picker("FPS", selection: $settings.videoFPS) {
                         ForEach([24, 30, 60, 120], id: \.self) { Text("\($0)").tag($0) }
-                    }.pickerStyle(.menu).tint(AGTheme.amber)
+                    }
+                    .pickerStyle(.menu).tint(AGTheme.amber)
+                    .onChange(of: settings.videoFPS) { _, fps in
+                        camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: fps)
+                    }
                 }
                 HStack {
                     Picker("Codec", selection: $settings.videoCodec) {
