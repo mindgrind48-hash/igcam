@@ -57,6 +57,19 @@ jobs:
           fi
           xcodegen --version
 
+      - name: Ensure Metal Toolchain is installed & pre-verify AGShaders.metal
+        run: |
+          set -euo pipefail
+          echo "=== Checking Metal Toolchain ==="
+          if ! xcrun -sdk iphonesimulator metal --version >/dev/null 2>&1; then
+            echo "Metal Toolchain missing; downloading component..."
+            xcodebuild -downloadComponent MetalToolchain || true
+          fi
+          xcrun -sdk iphonesimulator metal --version
+          xcrun -sdk iphonesimulator metal -c -target air64-apple-ios26.0-simulator AGiPhoneCamera/Metal/AGShaders.metal -o /tmp/AGShaders_sim.air 2>&1
+          xcrun -sdk iphoneos metal -c -target air64-apple-ios26.0 AGiPhoneCamera/Metal/AGShaders.metal -o /tmp/AGShaders_dev.air 2>&1
+          echo "OK: AGShaders.metal compiled cleanly for both Simulator and Device!"
+
       - name: Generate igcam.xcodeproj
         run: |
           xcodegen generate --spec project.yml
@@ -91,7 +104,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            | tee test.log
+            2>&1 | tee test.log
 
       - name: Build Release App for Physical iPhone Hardware (arm64)
         run: |
@@ -109,7 +122,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             ENABLE_BITCODE=NO \
-            | tee build.log
+            2>&1 | tee build.log
 
       - name: Validate App Bundle & Package Unsigned IPA
         run: |
