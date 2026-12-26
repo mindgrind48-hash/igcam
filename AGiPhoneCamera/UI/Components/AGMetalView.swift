@@ -115,56 +115,6 @@ public struct AGMetalView: UIViewRepresentable {
             let composited = scaled.composited(over: background)
 
             let needsOverlayKernel = (showPeaking || showZebra || showClipping)
-            if needsOverlayKernel {
-                renderer.ciContext.render(
-                    composited,
-                    to: drawable.texture,
-                    commandBuffer: commandBuffer,
-                    bounds: targetRect,
-                    colorSpace: renderer.colourSpace
-                )
-                commandBuffer.commit()
-                commandBuffer.waitUntilCompleted()
-
-                // Bug #5 fix: actually invoke our Metal `agFocusPeakingAndZebra` kernel for Peaking, Zebras & Clipping!
-                if let dev = renderer.device {
-                    let w = drawable.texture.width
-                    let h = drawable.texture.height
-                    if overlayOutTex == nil || overlayOutTex?.width != w || overlayOutTex?.height != h {
-                        let desc = MTLTextureDescriptor.texture2DDescriptor(
-                            pixelFormat: drawable.texture.pixelFormat,
-                            width: w,
-                            height: h,
-                            mipmapped: false
-                        )
-                        desc.usage = [.shaderRead, .shaderWrite, .renderTarget]
-                        overlayOutTex = dev.makeTexture(descriptor: desc)
-                    }
-                    if let tempTex = overlayOutTex,
-                       let blitCmd = queue.makeCommandBuffer(),
-                       let blit = blitCmd.makeBlitCommandEncoder() {
-                        blit.copy(from: drawable.texture, to: tempTex)
-                        blit.endEncoding()
-                        blitCmd.commit()
-                        blitCmd.waitUntilCompleted()
-
-                        var ov = AGOverlaySettings()
-                        ov.showFocusPeaking = showPeaking
-                        ov.showZebra = showZebra
-                        ov.zebraThreshold = zebraThreshold
-                        ov.showClippingWarnings = showClipping
-                        overlayPhase += 0.25
-                        renderer.applyOverlayKernels(input: tempTex, output: drawable.texture, settings: ov, phase: overlayPhase)
-                    }
-                }
-
-                if let presCmd = queue.makeCommandBuffer() {
-                    presCmd.present(drawable)
-                    presCmd.commit()
-                }
-                return
-            }
-
             renderer.ciContext.render(
                 composited,
                 to: drawable.texture,
@@ -172,6 +122,43 @@ public struct AGMetalView: UIViewRepresentable {
                 bounds: targetRect,
                 colorSpace: renderer.colourSpace
             )
+
+            // Round-3 Bug #5 fix: encode render + blit + Metal overlay kernel + present into ONE
+            // non-blocking MTLCommandBuffer — zero synchronous `waitUntilCompleted()` preview stalls!
+            if needsOverlayKernel, let dev = renderer.device {
+                let w = drawable.texture.width
+                let h = drawable.texture.height
+                if overlayOutTex == nil || overlayOutTex?.width != w || overlayOutTex?.height != h {
+                    let desc = MTLTextureDescriptor.texture2DDescriptor(
+                        pixelFormat: drawable.texture.pixelFormat,
+                        width: w,
+                        height: h,
+                        mipmapped: false
+                    )
+                    desc.usage = [.shaderRead, .shaderWrite, .renderTarget]
+                    overlayOutTex = dev.makeTexture(descriptor: desc)
+                }
+                if let tempTex = overlayOutTex,
+                   let blit = commandBuffer.makeBlitCommandEncoder() {
+                    blit.copy(from: drawable.texture, to: tempTex)
+                    blit.endEncoding()
+
+                    var ov = AGOverlaySettings()
+                    ov.showFocusPeaking = showPeaking
+                    ov.showZebra = showZebra
+                    ov.zebraThreshold = zebraThreshold
+                    ov.showClippingWarnings = showClipping
+                    overlayPhase += 0.25
+                    _ = renderer.encodeOverlayKernels(
+                        into: commandBuffer,
+                        input: tempTex,
+                        output: drawable.texture,
+                        settings: ov,
+                        phase: overlayPhase
+                    )
+                }
+            }
+
             commandBuffer.present(drawable)
             commandBuffer.commit()
         }

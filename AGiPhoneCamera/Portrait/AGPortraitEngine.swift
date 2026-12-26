@@ -10,6 +10,16 @@ import AVFoundation
 public final class AGPortraitEngine: @unchecked Sendable {
     public init() {}
 
+    /// Returns `true` when the user adjusted aperture, virtual lighting, or depth-map preview
+    /// beyond Apple's native default Portrait HEIC, so the software Portrait pipeline must bake
+    /// those edits instead of returning the unbaked native HEIC fast path.
+    public static func requiresSoftwareRender(for settings: AGPortraitSettings) -> Bool {
+        guard settings.isEnabled else { return false }
+        return settings.lightPreset != .none ||
+               settings.showDepthMap ||
+               abs(settings.simulatedFStop - 2.8) > 0.1
+    }
+
     /// Converts an `AVDepthData` disparity map into a resized `CIImage` in `DisparityFloat32`.
     public static func depthImage(from depthData: AVDepthData, targetSize: CGSize) -> CIImage? {
         let converted = depthData.converting(toDepthDataType: kCVPixelFormatType_DisparityFloat32)

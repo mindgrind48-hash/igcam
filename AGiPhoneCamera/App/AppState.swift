@@ -64,6 +64,11 @@ public final class AppState: ObservableObject {
     nonisolated(unsafe) private var cachedDepthMapSafe: CIImage?
     nonisolated(unsafe) private var activeLiveCaptureStacking = false
     nonisolated(unsafe) private var activeVideoRecording = false
+    nonisolated(unsafe) private var isLongExpSnapshot = false
+    nonisolated(unsafe) private var isAstroSnapshot = false
+    nonisolated(unsafe) private var isPanoSnapshot = false
+    nonisolated(unsafe) private var lastStackCaptureTime: CFAbsoluteTime = 0
+    nonisolated(unsafe) private var highResPanoSnapshot: CIImage? = nil
     private var configCancellables: Set<AnyCancellable> = []
 
     private var longExposureFrames: [CIImage] = []
@@ -91,6 +96,7 @@ public final class AppState: ObservableObject {
     }
 
     public func onAppear() {
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         syncSubsystemPowerStates()
         Task {
             await camera.requestPermissionsAndStart()
@@ -125,7 +131,10 @@ public final class AppState: ObservableObject {
 
         // Live GPU preview frame pipeline ONLY runs when at least one effect/overlay/recording/stack needs pixels!
         let needsStack = isLongExposureActive || isAstroCapturing || isPanoramaCapturing || videoEngine.isRecording
-        activeLiveCaptureStacking = isLongExposureActive || isAstroCapturing || isPanoramaCapturing
+        activeLiveCaptureStacking = isLongExposureActive || isAstroCapturing
+        isLongExpSnapshot = isLongExposureActive
+        isAstroSnapshot = isAstroCapturing
+        isPanoSnapshot = isPanoramaCapturing
         activeVideoRecording = videoEngine.isRecording
         let needsGPU = !overlayOpen && (settings.needsGPUViewfinder || needsStack)
         camera.isLiveFrameProcessingEnabled = needsGPU
@@ -137,6 +146,7 @@ public final class AppState: ObservableObject {
 
         if !needsGPU {
             cachedSkinMaskSafe = nil
+            highResPanoSnapshot = nil
             previewCIImage = nil
         }
     }
@@ -184,10 +194,39 @@ public final class AppState: ObservableObject {
                 defer { self.isPreviewBusy = false }
 
                 autoreleasepool {
-                    var ci = CIImage(cvPixelBuffer: pixelBuffer)
+                    let fullCI = CIImage(cvPixelBuffer: pixelBuffer)
+                    let fullMaxEdge = max(fullCI.extent.width, fullCI.extent.height)
+
+                    // Round-3 Bug #1 fix: Long Exposure, Astro & Panorama receive HIGH-RES CGImage-backed
+                    // copies (NOT the 960px preview!), freeing AVFoundation's limited CVPixelBuffer pool immediately!
+                    if self.isPanoSnapshot && fullMaxEdge > 0 {
+                        let pScale = min(1.0, 3840.0 / fullMaxEdge)
+                        let panoCI = pScale < 1.0 ? fullCI.transformed(by: CGAffineTransform(scaleX: pScale, y: pScale)) : fullCI
+                        if let cg = self.renderer.renderToCGImage(panoCI) {
+                            self.highResPanoSnapshot = CIImage(cgImage: cg)
+                        }
+                    }
+
+                    if shouldAccumulate && fullMaxEdge > 0 {
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if (now - self.lastStackCaptureTime) >= 0.22 {
+                            self.lastStackCaptureTime = now
+                            let sScale = min(1.0, 2560.0 / fullMaxEdge)
+                            let stackCI = sScale < 1.0 ? fullCI.transformed(by: CGAffineTransform(scaleX: sScale, y: sScale)) : fullCI
+                            if let cg = self.renderer.renderToCGImage(stackCI) {
+                                let ownedCI = CIImage(cgImage: cg)
+                                Task { @MainActor [weak self] in
+                                    guard let self else { return }
+                                    if self.isLongExposureActive { self.handleLongExposureFrame(ownedCI) }
+                                    if self.isAstroCapturing { self.handleAstroFrame(ownedCI) }
+                                }
+                            }
+                        }
+                    }
 
                     // Cap live GPU preview to max 960px (and downscale further under heat) so A19 Pro stays cool!
-                    let maxEdge = max(ci.extent.width, ci.extent.height)
+                    var ci = fullCI
+                    let maxEdge = fullMaxEdge
                     let targetEdge = 960.0 * Double(AGMetalRenderer.thermalPreviewScale(for: thermal))
                     if maxEdge > targetEdge && maxEdge > 0 {
                         let s = CGFloat(targetEdge / maxEdge)
@@ -226,14 +265,6 @@ public final class AppState: ObservableObject {
                         }
                     } else if !beautyActive {
                         self.cachedSkinMaskSafe = nil
-                    }
-
-                    if shouldAccumulate {
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            if self.isLongExposureActive { self.handleLongExposureFrame(ci) }
-                            if self.isAstroCapturing { self.handleAstroFrame(ci) }
-                        }
                     }
 
                     let outCI: CIImage
@@ -393,9 +424,14 @@ public final class AppState: ObservableObject {
                 config.beauty.hasActiveEffect ||
                 !config.activeLUTs.isEmpty
 
+            // Round-3 Bug #2 fix: if the user changed Portrait aperture, virtual lighting, or depth-map
+            // preview, run the software Portrait pipeline instead of skipping it via the native HEIC fast path!
+            let portraitCustomEffects = wantsPortrait && AGPortraitEngine.requiresSoftwareRender(for: config.portrait)
+
             let needsSoftwarePixelPipeline =
                 hdrFusedCI != nil ||
                 nonPortraitSoftwareEdits ||
+                portraitCustomEffects ||
                 captured.rawDNGData != nil ||
                 cap.mode == .nightSight ||
                 cap.mode == .actionPan ||
@@ -509,13 +545,16 @@ public final class AppState: ObservableObject {
             }
 
             let outputFormat: AGCaptureFormat = (cap.format == .tiff || cap.format == .jpeg) ? cap.format : .heif
+            // Avoid double-blur in Apple Photos when software Portrait bokeh/lighting is already baked into pixels;
+            // the unbaked native HEIC (with full Depth + PortraitEffectsMatte) stays preserved in `originalData`!
+            let embedDepthOnOutput = !portraitCustomEffects
             guard let finalCG = renderer.renderToCGImage(finalCI),
                   var finalData = AGCaptureEngine.encodeImage(
                       finalCG,
                       as: outputFormat,
                       metadata: captured.metadata,
-                      depthData: captured.depthData,
-                      portraitEffectsMatte: captured.portraitEffectsMatte
+                      depthData: embedDepthOnOutput ? captured.depthData : nil,
+                      portraitEffectsMatte: embedDepthOnOutput ? captured.portraitEffectsMatte : nil
                   ) else {
                 showToast("Failed to encode image.")
                 return
@@ -800,7 +839,7 @@ public final class AppState: ObservableObject {
     }
 
     public func addPanoramaSampleFrame() {
-        guard isPanoramaCapturing, let img = previewCIImage else { return }
+        guard isPanoramaCapturing, let img = highResPanoSnapshot ?? previewCIImage else { return }
         panoramaFrames.append(img)
         panoramaFramesCount = panoramaFrames.count
         AGHaptics.tick()
@@ -824,7 +863,10 @@ public final class AppState: ObservableObject {
         } else {
             do {
                 let extURL = settings.recordToExternalStorage ? settings.externalStoragePath.map { URL(fileURLWithPath: $0) } : nil
-                let isPortrait = camera.activePreviewImageSize.height > camera.activePreviewImageSize.width
+                let isPortrait = AGVideoEngine.isPortraitOrientation(
+                    imageSize: camera.activePreviewImageSize,
+                    deviceOrientation: UIDevice.current.orientation
+                )
                 try videoEngine.startRecording(
                     resolution: settings.videoResolution,
                     fps: settings.videoFPS,

@@ -271,4 +271,43 @@ final class IGCamTests: XCTestCase {
         XCTAssertEqual(port.width, 2160)
         XCTAssertEqual(port.height, 3840)
     }
+
+    func testSquareSensorVideoOrientationUsesDeviceOrientation() {
+        let square = CGSize(width: 1920, height: 1920)
+        XCTAssertTrue(AGVideoEngine.isPortraitOrientation(imageSize: square, deviceOrientation: .portrait))
+        XCTAssertTrue(AGVideoEngine.isPortraitOrientation(imageSize: square, deviceOrientation: .faceUp))
+        XCTAssertFalse(AGVideoEngine.isPortraitOrientation(imageSize: square, deviceOrientation: .landscapeLeft))
+        XCTAssertFalse(AGVideoEngine.isPortraitOrientation(imageSize: square, deviceOrientation: .landscapeRight))
+
+        // Non-square rear sensor still trusts actual rotated frame aspect
+        XCTAssertTrue(AGVideoEngine.isPortraitOrientation(imageSize: CGSize(width: 1080, height: 1920), deviceOrientation: .landscapeLeft))
+        XCTAssertFalse(AGVideoEngine.isPortraitOrientation(imageSize: CGSize(width: 1920, height: 1080), deviceOrientation: .portrait))
+    }
+
+    func testAppleLogColorHandlingBypassesRec709Conversion() {
+        XCTAssertFalse(AGVideoEngine.shouldBypassColorConversion(for: .sdr))
+        XCTAssertFalse(AGVideoEngine.shouldBypassColorConversion(for: .hdrHLG))
+        XCTAssertTrue(AGVideoEngine.shouldBypassColorConversion(for: .appleLog))
+        XCTAssertTrue(AGVideoEngine.shouldBypassColorConversion(for: .appleLog2))
+        XCTAssertNotNil(AGVideoEngine.preferredColorProperties(for: .hdrHLG))
+        XCTAssertNotNil(AGVideoEngine.preferredColorProperties(for: .appleLog))
+        XCTAssertNil(AGVideoEngine.preferredColorProperties(for: .appleLog2), "Apple Log 2 uses Apple Gamut from hardware attachments, not hardcoded BT.2020")
+    }
+
+    func testPortraitRequiresSoftwareRenderWhenCustomizingApertureOrLighting() {
+        var p = AGPortraitSettings()
+        p.isEnabled = true
+        XCTAssertFalse(AGPortraitEngine.requiresSoftwareRender(for: p), "Default portrait keeps native unbaked HEIC for Apple Photos depth slider")
+
+        p.simulatedFStop = 1.4
+        XCTAssertTrue(AGPortraitEngine.requiresSoftwareRender(for: p))
+
+        p.simulatedFStop = 2.8
+        p.lightPreset = .contour
+        XCTAssertTrue(AGPortraitEngine.requiresSoftwareRender(for: p))
+
+        p.lightPreset = .none
+        p.showDepthMap = true
+        XCTAssertTrue(AGPortraitEngine.requiresSoftwareRender(for: p))
+    }
 }

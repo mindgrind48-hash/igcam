@@ -5,6 +5,7 @@ import CoreImage
 import CoreVideo
 import Combine
 import VideoToolbox
+import UIKit
 
 public enum IGVideoError: LocalizedError {
     case cannotAddVideoInput
@@ -35,6 +36,7 @@ public final class AGVideoEngine: ObservableObject {
     private var targetHeight: Int = 1080
     private var targetPixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
     private var targetColorSpace: CGColorSpace? = CGColorSpace(name: CGColorSpace.itur_709)
+    private var activeColorProfile: AGVideoColorProfile = .sdr
     private var startPTS: CMTime?
     private let writerQueue = DispatchQueue(label: "com.mindgrind.igcam.videowriter", qos: .userInitiated)
     /// 16-bit half-float working CIContext preserves full 10-bit HDR HLG / Apple Log / Log 2 precision during resize/conversion!
@@ -44,7 +46,8 @@ public final class AGVideoEngine: ObservableObject {
     ])
     private var durationTimer: Timer?
     private var recordingStartDate: Date?
-    /// Blocks only *new* submissions after `stopRecording()` begins — already-queued frames ALWAYS drain cleanly!
+    /// Synchronizes enqueueing frames/audio vs closing submissions on stop so zero trailing samples are lost.
+    private let submissionLock = NSLock()
     nonisolated(unsafe) private var acceptingNewSubmissions = false
 
     public init() {}
@@ -60,10 +63,51 @@ public final class AGVideoEngine: ObservableObject {
         }
     }
 
+    /// Resolves output video dimensions respecting physical device orientation, including square
+    /// 1:1 sensors (iPhone 17 Pro Max front Center Stage camera) where `width == height` cannot
+    /// distinguish upright portrait from landscape!
+    public static func isPortraitOrientation(imageSize: CGSize, deviceOrientation: UIDeviceOrientation) -> Bool {
+        if abs(imageSize.width - imageSize.height) > 4.0 {
+            return imageSize.height > imageSize.width
+        }
+        if deviceOrientation.isLandscape {
+            return false
+        }
+        return true
+    }
+
     /// Resolves output video dimensions respecting device orientation so upright portrait recording
     /// does not center-crop ~68% of the frame and matches rotated `CVPixelBuffer`s for zero-copy passthrough.
     public static func resolvedDimensions(for resolution: AGVideoResolution, portrait: Bool) -> (width: Int, height: Int) {
         portrait ? (resolution.height, resolution.width) : (resolution.width, resolution.height)
+    }
+
+    /// Returns `true` for Apple Log and Apple Log 2 so Core Image skips Rec.709 color conversion
+    /// and preserves raw logarithmic code values verbatim during any resize.
+    public static func shouldBypassColorConversion(for colorProfile: AGVideoColorProfile) -> Bool {
+        colorProfile == .appleLog || colorProfile == .appleLog2
+    }
+
+    /// Explicit `AVVideoColorPropertiesKey` tagging for HLG and Apple Log.
+    /// For Apple Log 2 (Apple Gamut primaries), writer leaves nclc unset so hardware `CVBuffer`
+    /// attachments propagated from `AVCaptureVideoDataOutput` remain authoritative instead of mis-tagging BT.2020.
+    public static func preferredColorProperties(for colorProfile: AGVideoColorProfile) -> [String: Any]? {
+        switch colorProfile {
+        case .sdr, .appleLog2:
+            return nil
+        case .hdrHLG:
+            return [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_2100_HLG,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020
+            ]
+        case .appleLog:
+            return [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020
+            ]
+        }
     }
 
     public func startRecording(
@@ -104,9 +148,14 @@ public final class AGVideoEngine: ObservableObject {
         self.targetWidth = w
         self.targetHeight = h
         self.targetPixelFormat = chosenFmt
-        self.targetColorSpace = (colorProfile == .hdrHLG)
-            ? CGColorSpace(name: CGColorSpace.itur_2100_HLG)
-            : CGColorSpace(name: CGColorSpace.itur_709)
+        self.activeColorProfile = colorProfile
+        if Self.shouldBypassColorConversion(for: colorProfile) {
+            self.targetColorSpace = nil
+        } else if colorProfile == .hdrHLG {
+            self.targetColorSpace = CGColorSpace(name: CGColorSpace.itur_2100_HLG)
+        } else {
+            self.targetColorSpace = CGColorSpace(name: CGColorSpace.itur_709)
+        }
 
         var videoSettings: [String: Any] = [
             AVVideoCodecKey: avCodec,
@@ -129,12 +178,8 @@ public final class AGVideoEngine: ObservableObject {
             videoSettings[AVVideoCompressionPropertiesKey] = compression
         }
 
-        if colorProfile == .hdrHLG {
-            videoSettings[AVVideoColorPropertiesKey] = [
-                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
-                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_2100_HLG,
-                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020
-            ]
+        if let colorProps = Self.preferredColorProperties(for: colorProfile) {
+            videoSettings[AVVideoColorPropertiesKey] = colorProps
         }
 
         let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
@@ -180,7 +225,9 @@ public final class AGVideoEngine: ObservableObject {
         self.recordedDurationSeconds = 0.0
         self.lastError = nil
         self.recordingStartDate = Date()
+        submissionLock.lock()
         self.acceptingNewSubmissions = true
+        submissionLock.unlock()
         isRecording = true
         AGHaptics.detent()
 
@@ -193,12 +240,16 @@ public final class AGVideoEngine: ObservableObject {
     }
 
     /// Appends a video frame.
+    /// - Atomic enqueue barrier under `submissionLock` prevents trailing frame loss during stop.
     /// - Zero-copy passthrough when incoming `CVPixelBuffer` already matches native `420f` / `x420` 10-bit format & size!
-    /// - Otherwise converts/resizes via 16-bit half-float `CIContext` into the pooled `x420` / `420f` buffer.
+    /// - Otherwise resizes via color-managed `CIContext` (or raw `NSNull()` bypass for Apple Log / Log 2)
+    ///   and propagates source `CVBuffer` color/log attachments verbatim.
     public func appendVideoFrame(_ pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
-        // Bug #3 fix: check `acceptingNewSubmissions` ONLY at enqueue time, never inside the queued closure,
-        // so every already-queued frame drains completely when Stop is tapped!
-        guard acceptingNewSubmissions else { return }
+        submissionLock.lock()
+        guard acceptingNewSubmissions else {
+            submissionLock.unlock()
+            return
+        }
         writerQueue.async { [weak self] in
             guard let self,
                   let writer = self.assetWriter,
@@ -226,7 +277,11 @@ public final class AGVideoEngine: ObservableObject {
             guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outBuf) == kCVReturnSuccess,
                   let dest = outBuf else { return }
 
-            let srcCI = CIImage(cvPixelBuffer: pixelBuffer)
+            let bypassColor = Self.shouldBypassColorConversion(for: self.activeColorProfile)
+            let srcCI: CIImage = bypassColor
+                ? CIImage(cvPixelBuffer: pixelBuffer, options: [.colorSpace: NSNull()])
+                : CIImage(cvPixelBuffer: pixelBuffer)
+
             let scaleX = CGFloat(self.targetWidth) / max(srcCI.extent.width, 1)
             let scaleY = CGFloat(self.targetHeight) / max(srcCI.extent.height, 1)
             let scale = max(scaleX, scaleY)
@@ -237,14 +292,33 @@ public final class AGVideoEngine: ObservableObject {
             let cropped = scaled
                 .cropped(to: CGRect(x: ox, y: oy, width: CGFloat(self.targetWidth), height: CGFloat(self.targetHeight)))
                 .transformed(by: CGAffineTransform(translationX: -ox, y: -oy))
-            let cs = self.targetColorSpace ?? CGColorSpaceCreateDeviceRGB()
-            self.ciContext.render(cropped, to: dest, bounds: outBounds, colorSpace: cs)
+
+            if bypassColor {
+                // Keep raw Apple Log / Log 2 code values untouched and propagate hardware attachments verbatim
+                self.ciContext.render(cropped, to: dest, bounds: outBounds, colorSpace: nil)
+                CVBufferPropagateAttachments(pixelBuffer, dest)
+                if CVBufferCopyAttachment(dest, kCVImageBufferLogTransferFunctionKey, nil) == nil {
+                    let logVal: CFString = (self.activeColorProfile == .appleLog2)
+                        ? ("AppleLog2" as CFString)
+                        : kCVImageBufferLogTransferFunction_AppleLog
+                    CVBufferSetAttachment(dest, kCVImageBufferLogTransferFunctionKey, logVal, .shouldPropagate)
+                }
+            } else {
+                let cs = self.targetColorSpace ?? CGColorSpaceCreateDeviceRGB()
+                self.ciContext.render(cropped, to: dest, bounds: outBounds, colorSpace: cs)
+                CVBufferPropagateAttachments(pixelBuffer, dest)
+            }
             adaptor.append(dest, withPresentationTime: presentationTime)
         }
+        submissionLock.unlock()
     }
 
     public func appendAudioSample(_ sampleBuffer: CMSampleBuffer) {
-        guard acceptingNewSubmissions else { return }
+        submissionLock.lock()
+        guard acceptingNewSubmissions else {
+            submissionLock.unlock()
+            return
+        }
         writerQueue.async { [weak self] in
             guard let self,
                   let writer = self.assetWriter,
@@ -254,21 +328,29 @@ public final class AGVideoEngine: ObservableObject {
                   aIn.isReadyForMoreMediaData else { return }
             aIn.append(sampleBuffer)
         }
+        submissionLock.unlock()
     }
 
     public func stopRecording() async -> URL? {
         guard isRecording else { return nil }
-        // Block only NEW enqueues; all frames already queued on `writerQueue` finish writing cleanly!
-        acceptingNewSubmissions = false
         isRecording = false
         durationTimer?.invalidate()
         durationTimer = nil
         AGHaptics.shutter()
 
-        guard let writer = assetWriter else { return nil }
+        guard let writer = assetWriter else {
+            submissionLock.lock()
+            acceptingNewSubmissions = false
+            submissionLock.unlock()
+            return nil
+        }
         let outURL = writer.outputURL
 
+        // Atomically close new submissions AND enqueue the finish barrier under the same lock
+        // so zero in-flight frame/audio callbacks can slip past the stop barrier!
         let didStartSession = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            submissionLock.lock()
+            acceptingNewSubmissions = false
             writerQueue.async { [weak self] in
                 guard let self else {
                     cont.resume(returning: false)
@@ -279,6 +361,7 @@ public final class AGVideoEngine: ObservableObject {
                 self.audioInput?.markAsFinished()
                 cont.resume(returning: started)
             }
+            submissionLock.unlock()
         }
 
         if !didStartSession {
