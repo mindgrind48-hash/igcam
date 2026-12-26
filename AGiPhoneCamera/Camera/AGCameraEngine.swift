@@ -443,7 +443,7 @@ public final class AGCameraEngine: NSObject, ObservableObject {
                                     if dev.activeFormat.supportedDynamicAspectRatios.contains(rec.aspectRatio) {
                                         dev.setDynamicAspectRatio(rec.aspectRatio, completionHandler: nil)
                                     }
-                                    let clampedZ = AGMath.clamp(rec.zoomFactor, min: dev.minAvailableVideoZoomFactor, max: dev.maxAvailableVideoZoomFactor)
+                                    let clampedZ = AGMath.clamp(CGFloat(rec.zoomFactor), min: dev.minAvailableVideoZoomFactor, max: dev.maxAvailableVideoZoomFactor)
                                     dev.ramp(toVideoZoomFactor: clampedZ, withRate: 6.0)
                                     dev.unlockForConfiguration()
                                     Task { @MainActor [weak self] in self?.zoomFactor = clampedZ }
