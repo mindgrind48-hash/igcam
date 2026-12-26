@@ -78,15 +78,13 @@ public final class AGPortraitEngine: @unchecked Sendable {
 
             depthBlur.setValue(input, forKey: kCIInputImageKey)
             depthBlur.setValue(scaledDepth, forKey: "inputDisparityImage")
-            if let personMask {
+            if let personMask, depthBlur.inputKeys.contains("inputMatteImage") {
                 depthBlur.setValue(scale(personMask, to: extent), forKey: "inputMatteImage")
             }
-            if let hairMask {
+            if let hairMask, depthBlur.inputKeys.contains("inputHairImage") {
                 depthBlur.setValue(scale(hairMask, to: extent), forKey: "inputHairImage")
             }
-            if let skinMask {
-                depthBlur.setValue(scale(skinMask, to: extent), forKey: "inputSkinImage")
-            }
+            // Note: `inputSkinImage` removed — not part of Apple's documented `CIDepthBlurEffect` API.
             depthBlur.setValue(CIVector(x: focusX, y: focusY, z: focusW, w: focusH), forKey: "inputFocusRect")
             depthBlur.setValue(Float(AGMath.clamp(settings.simulatedFStop, min: 1.4, max: 16.0)), forKey: "inputAperture")
             depthBlur.setValue(Float(1.0), forKey: "inputScaleFactor")

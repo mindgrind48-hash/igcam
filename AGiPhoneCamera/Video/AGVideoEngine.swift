@@ -24,6 +24,7 @@ public enum IGVideoError: LocalizedError {
 @MainActor
 public final class AGVideoEngine: ObservableObject {
     @Published public private(set) var isRecording = false
+    @Published public private(set) var isFinishing = false
     @Published public private(set) var recordedDurationSeconds: Double = 0.0
     @Published public private(set) var lastRecordedURL: URL? = nil
     @Published public private(set) var lastError: String? = nil
@@ -88,12 +89,21 @@ public final class AGVideoEngine: ObservableObject {
         colorProfile == .appleLog || colorProfile == .appleLog2
     }
 
-    /// Explicit `AVVideoColorPropertiesKey` tagging for HLG and Apple Log.
-    /// For Apple Log 2 (Apple Gamut primaries), writer leaves nclc unset so hardware `CVBuffer`
-    /// attachments propagated from `AVCaptureVideoDataOutput` remain authoritative instead of mis-tagging BT.2020.
+    /// Promotes 8-bit H.264 to 10-bit HEVC Main10 for HDR HLG / Apple Log / Apple Log 2
+    /// so we never feed 10-bit `x420` buffers into an incompatible encoder configuration.
+    nonisolated public static func resolvedCodec(requested: AGVideoCodec, colorProfile: AGVideoColorProfile) -> (codec: AGVideoCodec, didPromote: Bool) {
+        if colorProfile != .sdr && requested == .h264 {
+            return (.hevc, true)
+        }
+        return (requested, false)
+    }
+
+    /// Explicit `AVVideoColorPropertiesKey` tagging.
+    /// For Apple Log and Apple Log 2, writer leaves nclc unset (never mis-tagging Log as Rec.709
+    /// or Apple Gamut as BT.2020) so hardware `CVBuffer` attachments propagated from capture stay authoritative.
     nonisolated public static func preferredColorProperties(for colorProfile: AGVideoColorProfile) -> [String: Any]? {
         switch colorProfile {
-        case .sdr, .appleLog2:
+        case .sdr, .appleLog, .appleLog2:
             return nil
         case .hdrHLG:
             return [
@@ -101,15 +111,10 @@ public final class AGVideoEngine: ObservableObject {
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_2100_HLG,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020
             ]
-        case .appleLog:
-            return [
-                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
-                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
-                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020
-            ]
         }
     }
 
+    @discardableResult
     public func startRecording(
         resolution: AGVideoResolution,
         fps: Int,
@@ -117,8 +122,11 @@ public final class AGVideoEngine: ObservableObject {
         colorProfile: AGVideoColorProfile,
         portrait: Bool = false,
         externalStorageDirectory: URL? = nil
-    ) throws {
-        guard !isRecording else { return }
+    ) throws -> Bool {
+        guard !isRecording && !isFinishing else {
+            lastError = isFinishing ? "Previous recording is still finalizing." : nil
+            return false
+        }
 
         let targetDir: URL
         if let ext = externalStorageDirectory, FileManager.default.isWritableFile(atPath: ext.path) {
@@ -126,15 +134,18 @@ public final class AGVideoEngine: ObservableObject {
         } else {
             targetDir = FileManager.default.temporaryDirectory
         }
-        let extName = (codec == .proRes422 || codec == .proRes422HQ) ? "mov" : "mp4"
-        let outURL = targetDir.appendingPathComponent("IGCAM_VIDEO_\(Int(Date().timeIntervalSince1970)).\(extName)")
+        let codecResult = Self.resolvedCodec(requested: codec, colorProfile: colorProfile)
+        let effectiveCodec = codecResult.codec
+        let extName = (effectiveCodec == .proRes422 || effectiveCodec == .proRes422HQ) ? "mov" : "mp4"
+        let uniqueSuffix = UUID().uuidString.prefix(8)
+        let outURL = targetDir.appendingPathComponent("IGCAM_VIDEO_\(Int(Date().timeIntervalSince1970))_\(uniqueSuffix).\(extName)")
         try? FileManager.default.removeItem(at: outURL)
 
         let fileType: AVFileType = (extName == "mov") ? .mov : .mp4
         let writer = try AVAssetWriter(outputURL: outURL, fileType: fileType)
 
         let avCodec: AVVideoCodecType
-        switch codec {
+        switch effectiveCodec {
         case .hevc: avCodec = .hevc
         case .h264: avCodec = .h264
         case .proRes422: avCodec = .proRes422
@@ -163,7 +174,7 @@ public final class AGVideoEngine: ObservableObject {
             AVVideoHeightKey: h
         ]
 
-        if codec == .hevc || codec == .h264 {
+        if effectiveCodec == .hevc || effectiveCodec == .h264 {
             let bitsPerPixel = resolution == .k4 ? (fps >= 60 ? 0.14 : 0.11) : 0.12
             let bitrate = Int(Double(w * h * max(24, fps)) * bitsPerPixel)
             var compression: [String: Any] = [
@@ -172,7 +183,7 @@ public final class AGVideoEngine: ObservableObject {
                 AVVideoAllowFrameReorderingKey: true
             ]
             // Request Main10 profile for true 10-bit HEVC HDR HLG / Apple Log / Log 2 encoding
-            if codec == .hevc && colorProfile != .sdr {
+            if effectiveCodec == .hevc && colorProfile != .sdr {
                 compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String
             }
             videoSettings[AVVideoCompressionPropertiesKey] = compression
@@ -237,6 +248,7 @@ public final class AGVideoEngine: ObservableObject {
                 self.recordedDurationSeconds = Date().timeIntervalSince(start)
             }
         }
+        return codecResult.didPromote
     }
 
     /// Appends a video frame.
@@ -331,9 +343,58 @@ public final class AGVideoEngine: ObservableObject {
         submissionLock.unlock()
     }
 
+    /// Appends a processed `CIImage` (when user explicitly opts into live video effects/beauty)
+    /// reusing the writer's own pooled buffer and propagating source color/log attachments.
+    public func appendVideoCIImage(_ image: CIImage, sourceBuffer: CVPixelBuffer, presentationTime: CMTime) {
+        submissionLock.lock()
+        guard acceptingNewSubmissions else {
+            submissionLock.unlock()
+            return
+        }
+        writerQueue.async { [weak self] in
+            guard let self,
+                  let writer = self.assetWriter,
+                  let vIn = self.videoInput,
+                  let adaptor = self.adaptor,
+                  writer.status == .writing else { return }
+
+            if self.startPTS == nil {
+                self.startPTS = presentationTime
+                writer.startSession(atSourceTime: presentationTime)
+            }
+            guard vIn.isReadyForMoreMediaData,
+                  let pool = adaptor.pixelBufferPool else { return }
+            var outBuf: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outBuf) == kCVReturnSuccess,
+                  let dest = outBuf else { return }
+
+            let scaleX = CGFloat(self.targetWidth) / max(image.extent.width, 1)
+            let scaleY = CGFloat(self.targetHeight) / max(image.extent.height, 1)
+            let scale = max(scaleX, scaleY)
+            let shifted = image.transformed(by: CGAffineTransform(translationX: -image.extent.origin.x, y: -image.extent.origin.y)
+                .concatenating(CGAffineTransform(scaleX: scale, y: scale)))
+            let ox = (shifted.extent.width - CGFloat(self.targetWidth)) * 0.5
+            let oy = (shifted.extent.height - CGFloat(self.targetHeight)) * 0.5
+            let outBounds = CGRect(x: 0, y: 0, width: self.targetWidth, height: self.targetHeight)
+            let cropped = shifted
+                .cropped(to: CGRect(x: ox, y: oy, width: CGFloat(self.targetWidth), height: CGFloat(self.targetHeight)))
+                .transformed(by: CGAffineTransform(translationX: -ox, y: -oy))
+
+            let bypassColor = Self.shouldBypassColorConversion(for: self.activeColorProfile)
+            self.ciContext.render(cropped, to: dest, bounds: outBounds, colorSpace: bypassColor ? nil : (self.targetColorSpace ?? CGColorSpaceCreateDeviceRGB()))
+            CVBufferPropagateAttachments(sourceBuffer, dest)
+            adaptor.append(dest, withPresentationTime: presentationTime)
+        }
+        submissionLock.unlock()
+    }
+
     public func stopRecording() async -> URL? {
         guard isRecording else { return nil }
+        // Round-4 fix: guard `isFinishing` until writer finalization fully finishes and clears references,
+        // preventing quick-restart races from overwriting writer/input state!
         isRecording = false
+        isFinishing = true
+        defer { isFinishing = false }
         durationTimer?.invalidate()
         durationTimer = nil
         AGHaptics.shutter()

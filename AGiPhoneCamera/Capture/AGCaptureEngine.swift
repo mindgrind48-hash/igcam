@@ -195,7 +195,7 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
     ) async throws -> [AGCapturedFrameData] {
         let offsets = AGMath.bracketEVOffsets(count: frameCount, spreadEV: spreadEV)
         let maxBracket = photoOutput.maxBracketedCapturePhotoCount
-        let trimmedOffsets = Array(offsets.prefix(max(1, maxBracket)))
+        let trimmedOffsets = AGMath.trimBracketOffsetsBalanced(offsets, maxCount: max(1, maxBracket))
         let bracketSettings: [AVCaptureAutoExposureBracketedStillImageSettings] = trimmedOffsets.map {
             AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(exposureTargetBias: $0)
         }

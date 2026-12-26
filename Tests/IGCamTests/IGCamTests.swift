@@ -290,8 +290,75 @@ final class IGCamTests: XCTestCase {
         XCTAssertTrue(AGVideoEngine.shouldBypassColorConversion(for: .appleLog))
         XCTAssertTrue(AGVideoEngine.shouldBypassColorConversion(for: .appleLog2))
         XCTAssertNotNil(AGVideoEngine.preferredColorProperties(for: .hdrHLG))
-        XCTAssertNotNil(AGVideoEngine.preferredColorProperties(for: .appleLog))
+        XCTAssertNil(AGVideoEngine.preferredColorProperties(for: .appleLog), "Apple Log leaves nclc unset so hardware LogTransferFunction stays authoritative")
         XCTAssertNil(AGVideoEngine.preferredColorProperties(for: .appleLog2), "Apple Log 2 uses Apple Gamut from hardware attachments, not hardcoded BT.2020")
+    }
+
+    func testVideoCodecPromotionFor10BitProfiles() {
+        let promoted = AGVideoEngine.resolvedCodec(requested: .h264, colorProfile: .appleLog)
+        XCTAssertEqual(promoted.codec, .hevc)
+        XCTAssertTrue(promoted.didPromote)
+
+        let hlgHEVC = AGVideoEngine.resolvedCodec(requested: .hevc, colorProfile: .hdrHLG)
+        XCTAssertEqual(hlgHEVC.codec, .hevc)
+        XCTAssertFalse(hlgHEVC.didPromote)
+
+        let sdrH264 = AGVideoEngine.resolvedCodec(requested: .h264, colorProfile: .sdr)
+        XCTAssertEqual(sdrH264.codec, .h264)
+        XCTAssertFalse(sdrH264.didPromote)
+    }
+
+    func testBalancedBracketTrimKeepsZeroEVCentered() {
+        let offsets: [Float] = [-2.0, -1.0, 0.0, 1.0, 2.0]
+        let trimmed = AGMath.trimBracketOffsetsBalanced(offsets, maxCount: 3)
+        XCTAssertEqual(trimmed, [-1.0, 0.0, 1.0])
+        XCTAssertEqual(AGMath.trimBracketOffsetsBalanced(offsets, maxCount: 1), [0.0])
+        XCTAssertEqual(AGMath.trimBracketOffsetsBalanced(offsets, maxCount: 5), offsets)
+    }
+
+    func testCropAwareFocusPointMapsInsideSensorBounds() {
+        // 4:3 portrait sensor cropped to 1:1 square inside 400x800 screen
+        let sensor = CGSize(width: 3000, height: 4000)
+        let screen = CGSize(width: 400, height: 800)
+        let centerTap = CGPoint(x: 200, y: 400)
+        let norm = AGMath.cropAwareNormalizedImagePoint(fromViewTap: centerTap, imageSize: sensor, aspectRatio: 1.0, containerSize: screen, fitMode: .fit)!
+        XCTAssertEqual(norm.x, 0.5, accuracy: 0.001)
+        XCTAssertEqual(norm.y, 0.5, accuracy: 0.001)
+
+        // Top edge of 1:1 crop corresponds to y = 500/4000 = 0.125 in full 3000x4000 sensor
+        let topEdge = AGMath.cropAwareNormalizedImagePoint(fromViewTap: CGPoint(x: 200, y: 200), imageSize: sensor, aspectRatio: 1.0, containerSize: screen, fitMode: .fit)!
+        XCTAssertEqual(topEdge.y, 0.125, accuracy: 0.005)
+        let roundTrip = AGMath.cropAwareViewPoint(fromNormalizedImagePoint: topEdge, imageSize: sensor, aspectRatio: 1.0, containerSize: screen, fitMode: .fit)
+        XCTAssertEqual(roundTrip.y, 200, accuracy: 1.0)
+    }
+
+    @MainActor
+    func testResetAllAlsoResetsVideoAndStoragePreferences() {
+        let suite = "igcam.resetvideo.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suite)!
+        defer { ud.removePersistentDomain(forName: suite) }
+
+        let s = AGSettingsStore(defaults: ud)
+        s.videoResolution = .p1080
+        s.videoFPS = 60
+        s.videoCodec = .proRes422
+        s.videoColorProfile = .appleLog
+        s.videoStabilizationEnabled = false
+        s.applyEffectsToVideo = true
+        s.controlPanelPlacement = .top
+        s.recordToExternalStorage = true
+        s.externalStoragePath = "/tmp/fake"
+        s.resetAllToStockDefaults()
+
+        XCTAssertEqual(s.videoResolution, .k4)
+        XCTAssertEqual(s.videoFPS, 30)
+        XCTAssertEqual(s.videoCodec, .hevc)
+        XCTAssertEqual(s.videoColorProfile, .sdr)
+        XCTAssertTrue(s.videoStabilizationEnabled)
+        XCTAssertFalse(s.applyEffectsToVideo)
+        XCTAssertEqual(s.controlPanelPlacement, .bottom)
+        XCTAssertFalse(s.recordToExternalStorage)
+        XCTAssertNil(s.externalStoragePath)
     }
 
     func testPortraitRequiresSoftwareRenderWhenCustomizingApertureOrLighting() {

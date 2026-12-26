@@ -153,6 +153,13 @@ public enum IGPreviewFitMode: String, CaseIterable, Identifiable, Codable, Senda
     public var id: String { rawValue }
 }
 
+public enum IGControlPanelPlacement: String, CaseIterable, Identifiable, Codable, Sendable {
+    case bottom = "Bottom"
+    case top = "Top"
+
+    public var id: String { rawValue }
+}
+
 public struct IGCenterStageSettings: Codable, Equatable, Sendable {
     /// Uses AVCaptureSmartFramingMonitor (iOS 26+) on the iPhone 17 Pro Max square front sensor.
     public var smartFramingEnabled: Bool = false

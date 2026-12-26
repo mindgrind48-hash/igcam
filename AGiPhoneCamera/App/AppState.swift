@@ -64,11 +64,13 @@ public final class AppState: ObservableObject {
     nonisolated(unsafe) private var cachedDepthMapSafe: CIImage?
     nonisolated(unsafe) private var activeLiveCaptureStacking = false
     nonisolated(unsafe) private var activeVideoRecording = false
+    nonisolated(unsafe) private var activeBakeVideoEffects = false
     nonisolated(unsafe) private var isLongExpSnapshot = false
     nonisolated(unsafe) private var isAstroSnapshot = false
-    nonisolated(unsafe) private var isPanoSnapshot = false
+    nonisolated(unsafe) private var longExpIntervalSnapshot: Double = 0.25
+    nonisolated(unsafe) private var astroIntervalSnapshot: Double = 0.65
+    nonisolated(unsafe) private var pendingPanoCapture = false
     nonisolated(unsafe) private var lastStackCaptureTime: CFAbsoluteTime = 0
-    nonisolated(unsafe) private var highResPanoSnapshot: CIImage? = nil
     private var configCancellables: Set<AnyCancellable> = []
 
     private var longExposureFrames: [CIImage] = []
@@ -129,14 +131,20 @@ public final class AppState: ObservableObject {
         // CPU Histogram YUV scan only runs when Histogram toggle is ON
         camera.isHistogramEnabled = !overlayOpen && settings.overlays.showHistogram
 
-        // Live GPU preview frame pipeline ONLY runs when at least one effect/overlay/recording/stack needs pixels!
-        let needsStack = isLongExposureActive || isAstroCapturing || isPanoramaCapturing || videoEngine.isRecording
+        // Live GPU preview frame pipeline ONLY runs when preview effects, overlays, stacking, or baked video effects need pixels!
+        // Pure Stock Off video recording delivers RAW buffers directly to AVAssetWriter with 0% Core Image / SwiftUI preview overhead!
+        let needsStack = isLongExposureActive || isAstroCapturing || isPanoramaCapturing
+        let bakeEffectsToVideo = videoEngine.isRecording && settings.applyEffectsToVideo && (settings.renderConfig.hasAnyActiveProcessing || settings.videoLiveBeautyEnabled)
         activeLiveCaptureStacking = isLongExposureActive || isAstroCapturing
         isLongExpSnapshot = isLongExposureActive
         isAstroSnapshot = isAstroCapturing
-        isPanoSnapshot = isPanoramaCapturing
+        longExpIntervalSnapshot = max(0.22, settings.longExposureDurationSeconds / 24.0)
+        astroIntervalSnapshot = max(0.25, settings.astroMaxSeconds / 36.0)
         activeVideoRecording = videoEngine.isRecording
-        let needsGPU = !overlayOpen && (settings.needsGPUViewfinder || needsStack)
+        activeBakeVideoEffects = bakeEffectsToVideo
+        camera.isVideoFrameDeliveryEnabled = !overlayOpen && videoEngine.isRecording && !bakeEffectsToVideo
+
+        let needsGPU = !overlayOpen && (settings.needsGPUViewfinder || needsStack || bakeEffectsToVideo)
         camera.isLiveFrameProcessingEnabled = needsGPU
 
         // Push lightweight immutable snapshots for the background preview queue
@@ -146,7 +154,6 @@ public final class AppState: ObservableObject {
 
         if !needsGPU {
             cachedSkinMaskSafe = nil
-            highResPanoSnapshot = nil
             previewCIImage = nil
         }
     }
@@ -175,11 +182,13 @@ public final class AppState: ObservableObject {
             }
         }
 
+        camera.onRawVideoSample = { [weak self] pixelBuffer, pts in
+            guard let self, self.activeVideoRecording, !self.activeBakeVideoEffects else { return }
+            self.videoEngine.appendVideoFrame(pixelBuffer, presentationTime: pts)
+        }
+
         camera.onVideoFrame = { [weak self] pixelBuffer, pts in
             guard let self else { return }
-            if self.activeVideoRecording {
-                self.videoEngine.appendVideoFrame(pixelBuffer, presentationTime: pts)
-            }
             // Drop immediately if previous frame is still rendering (zero frame pileup / zero Jetsam spike!)
             guard !self.isPreviewBusy else { return }
             self.isPreviewBusy = true
@@ -188,6 +197,7 @@ public final class AppState: ObservableObject {
             let thermal = self.latestThermalSnapshot
             let comparing = self.isBeforeAfterSnapshot
             let shouldAccumulate = self.activeLiveCaptureStacking
+            let shouldBakeVideo = self.activeVideoRecording && self.activeBakeVideoEffects
 
             self.previewQueue.async { [weak self] in
                 guard let self else { return }
@@ -197,19 +207,29 @@ public final class AppState: ObservableObject {
                     let fullCI = CIImage(cvPixelBuffer: pixelBuffer)
                     let fullMaxEdge = max(fullCI.extent.width, fullCI.extent.height)
 
-                    // Round-3 Bug #1 fix: Long Exposure, Astro & Panorama receive HIGH-RES CGImage-backed
-                    // copies (NOT the 960px preview!), freeing AVFoundation's limited CVPixelBuffer pool immediately!
-                    if self.isPanoSnapshot && fullMaxEdge > 0 {
+                    // Round-4 fix: Panorama renders ONE high-res frame ONLY when user taps `+ FRAME`
+                    // (zero continuous 3840px heat while panning!).
+                    if self.pendingPanoCapture && fullMaxEdge > 0 {
+                        self.pendingPanoCapture = false
                         let pScale = min(1.0, 3840.0 / fullMaxEdge)
                         let panoCI = pScale < 1.0 ? fullCI.transformed(by: CGAffineTransform(scaleX: pScale, y: pScale)) : fullCI
                         if let cg = self.renderer.renderToCGImage(panoCI) {
-                            self.highResPanoSnapshot = CIImage(cgImage: cg)
+                            let ownedPano = CIImage(cgImage: cg)
+                            Task { @MainActor [weak self] in
+                                guard let self, self.isPanoramaCapturing else { return }
+                                self.panoramaFrames.append(ownedPano)
+                                self.panoramaFramesCount = self.panoramaFrames.count
+                                AGHaptics.tick()
+                            }
                         }
                     }
 
+                    // Round-4 fix: Long Exposure & Astro dynamically space sampling across the ENTIRE selected duration
+                    // (e.g., 30s Long Exp -> ~1.25s/frame, 45s Astro -> ~1.25s/frame)!
                     if shouldAccumulate && fullMaxEdge > 0 {
                         let now = CFAbsoluteTimeGetCurrent()
-                        if (now - self.lastStackCaptureTime) >= 0.22 {
+                        let minInterval = self.isAstroSnapshot ? self.astroIntervalSnapshot : self.longExpIntervalSnapshot
+                        if (now - self.lastStackCaptureTime) >= minInterval {
                             self.lastStackCaptureTime = now
                             let sScale = min(1.0, 2560.0 / fullMaxEdge)
                             let stackCI = sScale < 1.0 ? fullCI.transformed(by: CGAffineTransform(scaleX: sScale, y: sScale)) : fullCI
@@ -222,6 +242,20 @@ public final class AppState: ObservableObject {
                                 }
                             }
                         }
+                    }
+
+                    // Optional user opt-in: bake live styles/LUTs/beauty directly into recorded video
+                    if shouldBakeVideo {
+                        let videoOut = (!comparing && config.hasAnyActiveProcessing)
+                            ? self.pipeline.process(
+                                fullCI,
+                                configuration: config,
+                                skinMask: self.cachedSkinMaskSafe,
+                                depthMap: self.cachedDepthMapSafe,
+                                isFinalCapture: false
+                            )
+                            : fullCI
+                        self.videoEngine.appendVideoCIImage(videoOut, sourceBuffer: pixelBuffer, presentationTime: pts)
                     }
 
                     // Cap live GPU preview to max 960px (and downscale further under heat) so A19 Pro stays cool!
@@ -313,7 +347,7 @@ public final class AppState: ObservableObject {
             }
             settings.renderConfig.portrait.isEnabled = false
         case .video:
-            camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: settings.videoFPS)
+            camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: settings.videoFPS, stabilizationEnabled: settings.videoStabilizationEnabled)
             settings.renderConfig.portrait.isEnabled = false
         case .photo, .longExposure, .panorama:
             settings.renderConfig.portrait.isEnabled = false
@@ -839,10 +873,8 @@ public final class AppState: ObservableObject {
     }
 
     public func addPanoramaSampleFrame() {
-        guard isPanoramaCapturing, let img = highResPanoSnapshot ?? previewCIImage else { return }
-        panoramaFrames.append(img)
-        panoramaFramesCount = panoramaFrames.count
-        AGHaptics.tick()
+        guard isPanoramaCapturing else { return }
+        pendingPanoCapture = true
     }
 
     // MARK: Video
@@ -851,7 +883,6 @@ public final class AppState: ObservableObject {
         if videoEngine.isRecording {
             Task {
                 let url = await videoEngine.stopRecording()
-                // Bug #1 fix: turn off live frame pumping once recording ends (if no live effect is active)
                 syncSubsystemPowerStates()
                 if let url {
                     let ok = await library.saveVideoToPhotos(url: url)
@@ -861,13 +892,24 @@ public final class AppState: ObservableObject {
                 }
             }
         } else {
+            guard !videoEngine.isFinishing else {
+                showToast("Finishing previous recording…")
+                return
+            }
             do {
-                let extURL = settings.recordToExternalStorage ? settings.externalStoragePath.map { URL(fileURLWithPath: $0) } : nil
+                var extURL: URL? = nil
+                if settings.recordToExternalStorage {
+                    if let path = settings.externalStoragePath {
+                        extURL = URL(fileURLWithPath: path)
+                    } else {
+                        showToast("No external folder selected; saving internally.")
+                    }
+                }
                 let isPortrait = AGVideoEngine.isPortraitOrientation(
                     imageSize: camera.activePreviewImageSize,
                     deviceOrientation: UIDevice.current.orientation
                 )
-                try videoEngine.startRecording(
+                let didPromote = try videoEngine.startRecording(
                     resolution: settings.videoResolution,
                     fps: settings.videoFPS,
                     codec: settings.videoCodec,
@@ -875,9 +917,14 @@ public final class AppState: ObservableObject {
                     portrait: isPortrait,
                     externalStorageDirectory: extURL
                 )
-                // Bug #1 fix: IMMEDIATELY enable camera frame callbacks when recording starts!
                 syncSubsystemPowerStates()
-                showToast("Recording \(settings.videoResolution.rawValue) \(settings.videoFPS)fps · \(settings.videoCodec.rawValue)")
+                if let warn = camera.lastVideoFormatWarning {
+                    showToast(warn)
+                } else if didPromote {
+                    showToast("HEVC Main10 used for 10-bit \(settings.videoColorProfile.rawValue)")
+                } else {
+                    showToast("Recording \(settings.videoResolution.rawValue) \(settings.videoFPS)fps · \(settings.videoCodec.rawValue)")
+                }
             } catch {
                 syncSubsystemPowerStates()
                 showToast("Video error: \(error.localizedDescription)")

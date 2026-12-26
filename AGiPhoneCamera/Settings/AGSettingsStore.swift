@@ -35,6 +35,10 @@ public final class AGSettingsStore: ObservableObject {
     @Published public var videoColorProfile: AGVideoColorProfile = .sdr
     @Published public var videoStabilizationEnabled: Bool = true
     @Published public var videoLiveBeautyEnabled: Bool = false
+    /// When false (default), original camera buffers go straight to AVAssetWriter for max 4K60/120 performance.
+    /// When true, active styles/LUTs/beauty are rendered into the recorded video stream.
+    @Published public var applyEffectsToVideo: Bool = false
+    @Published public var controlPanelPlacement: IGControlPanelPlacement = .bottom
     @Published public var recordToExternalStorage: Bool = false
     @Published public var externalStoragePath: String? = nil
     @Published public var savedCameraPresets: [AGCameraPreset] = []
@@ -72,6 +76,10 @@ public final class AGSettingsStore: ObservableObject {
         var videoCodec: AGVideoCodec
         var videoColorProfile: AGVideoColorProfile
         var videoStabilizationEnabled: Bool
+        var applyEffectsToVideo: Bool?
+        var controlPanelPlacement: IGControlPanelPlacement?
+        var recordToExternalStorage: Bool?
+        var externalStoragePath: String?
     }
 
     /// True ONLY when live viewfinder needs GPU Core Image / Metal shaders.
@@ -144,6 +152,10 @@ public final class AGSettingsStore: ObservableObject {
                 videoCodec = p.videoCodec
                 videoColorProfile = p.videoColorProfile
                 videoStabilizationEnabled = p.videoStabilizationEnabled
+                applyEffectsToVideo = p.applyEffectsToVideo ?? false
+                controlPanelPlacement = p.controlPanelPlacement ?? .bottom
+                recordToExternalStorage = p.recordToExternalStorage ?? false
+                externalStoragePath = p.externalStoragePath
             }
         } else {
             renderConfig = .stockDefault
@@ -183,7 +195,11 @@ public final class AGSettingsStore: ObservableObject {
                 videoFPS: videoFPS,
                 videoCodec: videoCodec,
                 videoColorProfile: videoColorProfile,
-                videoStabilizationEnabled: videoStabilizationEnabled
+                videoStabilizationEnabled: videoStabilizationEnabled,
+                applyEffectsToVideo: applyEffectsToVideo,
+                controlPanelPlacement: controlPanelPlacement,
+                recordToExternalStorage: recordToExternalStorage,
+                externalStoragePath: externalStoragePath
             )
             if let data = try? encoder.encode(prefs) {
                 defaults.set(data, forKey: prefsKey)
@@ -241,6 +257,16 @@ public final class AGSettingsStore: ObservableObject {
         persistSettingsAcrossLaunches = false
         useZeroShutterLag = true
         topShotEnabled = false
+        videoResolution = .k4
+        videoFPS = 30
+        videoCodec = .hevc
+        videoColorProfile = .sdr
+        videoStabilizationEnabled = true
+        videoLiveBeautyEnabled = false
+        applyEffectsToVideo = false
+        controlPanelPlacement = .bottom
+        recordToExternalStorage = false
+        externalStoragePath = nil
         defaults.removeObject(forKey: configKey)
         defaults.removeObject(forKey: overlaysKey)
         defaults.removeObject(forKey: styles3Key)
