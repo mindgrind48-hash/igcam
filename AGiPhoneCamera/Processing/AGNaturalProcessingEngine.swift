@@ -29,6 +29,13 @@ public final class AGNaturalProcessingEngine: @unchecked Sendable {
         let baseNR: Double
 
         switch mode {
+        case .stockOff:
+            // Pure untouched passthrough: zero contrast, vibrance, sharpening, NR, or filmic curve
+            shoulderStrength = 0.0
+            baseContrast = 1.0
+            baseVibrance = 0.0
+            baseSharpen = 0.0
+            baseNR = 0.0
         case .pure:
             // Process Zero ethos: zero aggressive sharpening/NR/contrast/saturation
             shoulderStrength = 0.12 * t

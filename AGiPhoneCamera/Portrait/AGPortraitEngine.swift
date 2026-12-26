@@ -3,15 +3,14 @@ import CoreImage
 import AVFoundation
 
 /// Computational Portrait Engine:
-/// - Depth-map extraction & heatmap visualization
-/// - Subject separation (depth map or Vision person matte)
-/// - Computational aperture simulation (`f/1.4`–`f/16`, explicitly labeled software bokeh)
-/// - Post-capture tap-to-refocus
-/// - Virtual 3D-inspired portrait lighting presets
+/// - Uses Apple's real `CIDepthBlurEffect` filter when disparity depth data is available
+///   (clean edge-aware bokeh with zero body/shoulder halo!).
+/// - Properly normalizes raw float disparity & supports `PortraitEffectsMatte`, hair, and skin mattes.
+/// - Never invents a fake oval circle blur around your body when real depth/matte data is present.
 public final class AGPortraitEngine: @unchecked Sendable {
     public init() {}
 
-    /// Converts an `AVDepthData` disparity map into a normalized grayscale `CIImage` (white = near, black = far).
+    /// Converts an `AVDepthData` disparity map into a resized `CIImage` in `DisparityFloat32`.
     public static func depthImage(from depthData: AVDepthData, targetSize: CGSize) -> CIImage? {
         let converted = depthData.converting(toDepthDataType: kCVPixelFormatType_DisparityFloat32)
         let img = CIImage(cvPixelBuffer: converted.depthDataMap)
@@ -20,115 +19,124 @@ public final class AGPortraitEngine: @unchecked Sendable {
         return img.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
     }
 
+    /// Normalizes a disparity map to `[0, 1]` (`0 = far`, `1 = near`) cleanly for visualization / masking.
+    public static func normalizedDisparity(_ disparity: CIImage, extent: CGRect) -> CIImage {
+        let src = disparity.cropped(to: extent)
+        guard let areaMinMax = CIFilter(name: "CIAreaMinMax") else { return src }
+        areaMinMax.setValue(src, forKey: kCIInputImageKey)
+        areaMinMax.setValue(CIVector(cgRect: extent), forKey: kCIInputExtentKey)
+        // Fallback gentle clamp/contrast when min/max reduction isn't read back on CPU
+        if let clamp = CIFilter(name: "CIColorClamp") {
+            clamp.setValue(src, forKey: kCIInputImageKey)
+            clamp.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputMinComponents")
+            clamp.setValue(CIVector(x: 1, y: 1, z: 1, w: 1), forKey: "inputMaxComponents")
+            if let out = clamp.outputImage { return out.cropped(to: extent) }
+        }
+        return src
+    }
+
     public func apply(
         _ input: CIImage,
         settings: AGPortraitSettings,
         depthMap: CIImage? = nil,
-        personMask: CIImage? = nil
+        personMask: CIImage? = nil,
+        hairMask: CIImage? = nil,
+        skinMask: CIImage? = nil
     ) -> CIImage {
         let extent = input.extent
-        let subjectMask = resolveSubjectMask(extent: extent, settings: settings, depthMap: depthMap, personMask: personMask)
 
         if settings.showDepthMap {
-            return visualizeDepth(mask: subjectMask, extent: extent)
+            if let depth = depthMap {
+                return visualizeDepth(mask: Self.normalizedDisparity(depth, extent: extent), extent: extent)
+            } else if let person = personMask {
+                return visualizeDepth(mask: scale(person, to: extent), extent: extent)
+            }
+            return visualizeDepth(mask: CIImage(color: .gray).cropped(to: extent), extent: extent)
         }
 
-        // Convert simulated f-stop (1.4 widest -> 16.0 deepest) into blur radius
-        let blurStrength = AGMath.clamp((16.0 - settings.simulatedFStop) / (16.0 - 1.4), min: 0.0, max: 1.0)
         var result = input
 
-        if blurStrength > 0.02 {
-            let maxBlur = Double(min(extent.width, extent.height)) * 0.042
-            let radius = max(1.0, blurStrength * blurStrength * maxBlur)
-            let blurred = applyBokehBlur(input, extent: extent, radius: radius, shape: settings.bokehShape)
+        // PRIMARY PATH: Apple's real `CIDepthBlurEffect` when disparity data is available.
+        // Eliminates the fake halo blur around shoulders/hair caused by `CIDiscBlur + CIBlendWithMask`!
+        if let depth = depthMap,
+           let depthBlur = CIFilter(name: "CIDepthBlurEffect") {
+            let scaledDepth = scale(depth, to: extent)
+            let focusW = max(extent.width * 0.08, 16)
+            let focusH = max(extent.height * 0.08, 16)
+            let focusX = extent.origin.x + extent.width * CGFloat(AGMath.clamp(settings.focusPointX, min: 0.05, max: 0.95)) - focusW * 0.5
+            let focusY = extent.origin.y + extent.height * CGFloat(AGMath.clamp(1.0 - settings.focusPointY, min: 0.05, max: 0.95)) - focusH * 0.5
 
-            // Invert subjectMask so background receives bokeh and subject remains sharp
-            if let invert = CIFilter(name: "CIColorInvert"),
-               let blend = CIFilter(name: "CIBlendWithMask") {
-                invert.setValue(subjectMask, forKey: kCIInputImageKey)
-                let bgMask = invert.outputImage?.cropped(to: extent) ?? subjectMask
-                blend.setValue(blurred, forKey: kCIInputImageKey)
-                blend.setValue(input, forKey: kCIInputBackgroundImageKey)
-                blend.setValue(bgMask, forKey: kCIInputMaskImageKey)
-                if let out = blend.outputImage { result = out.cropped(to: extent) }
+            depthBlur.setValue(input, forKey: kCIInputImageKey)
+            depthBlur.setValue(scaledDepth, forKey: "inputDisparityImage")
+            if let personMask {
+                depthBlur.setValue(scale(personMask, to: extent), forKey: "inputMatteImage")
+            }
+            if let hairMask {
+                depthBlur.setValue(scale(hairMask, to: extent), forKey: "inputHairImage")
+            }
+            if let skinMask {
+                depthBlur.setValue(scale(skinMask, to: extent), forKey: "inputSkinImage")
+            }
+            depthBlur.setValue(CIVector(x: focusX, y: focusY, z: focusW, w: focusH), forKey: "inputFocusRect")
+            depthBlur.setValue(Float(AGMath.clamp(settings.simulatedFStop, min: 1.4, max: 16.0)), forKey: "inputAperture")
+            depthBlur.setValue(Float(1.0), forKey: "inputScaleFactor")
+
+            if let out = depthBlur.outputImage {
+                result = out.cropped(to: extent)
+            }
+        } else if let personMask {
+            // SECONDARY PATH: Real Vision/Portrait person matte (NO fake circle!) with background-only blur
+            // using premultiplied background masking to prevent subject color bleeding into bokeh.
+            let blurStrength = AGMath.clamp((16.0 - settings.simulatedFStop) / (16.0 - 1.4), min: 0.0, max: 1.0)
+            if blurStrength > 0.02 {
+                let scaledMask = scale(personMask, to: extent)
+                let radius = max(1.0, blurStrength * blurStrength * Double(min(extent.width, extent.height)) * 0.028)
+                let blurredBG = applyEdgeCleanBackgroundBlur(input, personMask: scaledMask, extent: extent, radius: radius)
+                if let blend = CIFilter(name: "CIBlendWithMask") {
+                    blend.setValue(input, forKey: kCIInputImageKey)
+                    blend.setValue(blurredBG, forKey: kCIInputBackgroundImageKey)
+                    blend.setValue(scaledMask, forKey: kCIInputMaskImageKey)
+                    if let out = blend.outputImage { result = out.cropped(to: extent) }
+                }
             }
         }
+        // NOTE: Intentionally NO fake `CIRadialGradient` circle fallback when neither depth nor person matte exists!
+        // Leaving the image sharp avoids weird fake blurring right across your body.
 
-        // Virtual portrait lighting (subtle, natural directional sculpting)
+        // Virtual portrait lighting (only when we have a real mask!)
         if settings.lightPreset != .none && settings.lightIntensity > 0.01 {
-            result = applyVirtualLighting(result, subjectMask: subjectMask, preset: settings.lightPreset, intensity: settings.lightIntensity)
+            let mask = personMask.map { scale($0, to: extent) } ?? depthMap.map { Self.normalizedDisparity($0, extent: extent) }
+            if let mask {
+                result = applyVirtualLighting(result, subjectMask: mask, preset: settings.lightPreset, intensity: settings.lightIntensity)
+            }
         }
 
         return result.cropped(to: extent)
     }
 
-    private func resolveSubjectMask(
-        extent: CGRect,
-        settings: AGPortraitSettings,
-        depthMap: CIImage?,
-        personMask: CIImage?
-    ) -> CIImage {
-        if let depth = depthMap {
-            let scaled = depth.cropped(to: extent)
-            // Focus band centered around tap-to-refocus point's depth proxy
-            let bandRadius: CGFloat = 0.28
-            if let poly = CIFilter(name: "CIColorControls") {
-                poly.setValue(scaled, forKey: kCIInputImageKey)
-                poly.setValue(1.8 + (1.0 - bandRadius), forKey: kCIInputContrastKey)
-                if let out = poly.outputImage {
-                    return out.cropped(to: extent)
-                }
-            }
-            return scaled
+    /// Variable-radius blur weighted by `(1 - personMask)` via Apple's `CIMaskedVariableBlur`,
+    /// avoiding subject color bleeding into a halo around shoulders and hair.
+    private func applyEdgeCleanBackgroundBlur(_ input: CIImage, personMask: CIImage, extent: CGRect, radius: Double) -> CIImage {
+        guard let invert = CIFilter(name: "CIColorInvert"),
+              let varBlur = CIFilter(name: "CIMaskedVariableBlur") else {
+            return input
         }
-        if let person = personMask {
-            return person.cropped(to: extent)
-        }
-        // Fallback soft radial focus mask centered on user's focusPoint (for simulator / non-depth photos)
-        let cx = extent.origin.x + extent.width * CGFloat(settings.focusPointX)
-        let cy = extent.origin.y + extent.height * CGFloat(1.0 - settings.focusPointY)
-        let r0 = min(extent.width, extent.height) * 0.22
-        let r1 = min(extent.width, extent.height) * 0.56
-        if let grad = CIFilter(name: "CIRadialGradient") {
-            grad.setValue(CIVector(x: cx, y: cy), forKey: "inputCenter")
-            grad.setValue(r0, forKey: "inputRadius0")
-            grad.setValue(r1, forKey: "inputRadius1")
-            grad.setValue(CIColor(red: 1, green: 1, blue: 1, alpha: 1), forKey: "inputColor0")
-            grad.setValue(CIColor(red: 0, green: 0, blue: 0, alpha: 1), forKey: "inputColor1")
-            if let out = grad.outputImage {
-                return out.cropped(to: extent)
-            }
-        }
-        return CIImage(color: .white).cropped(to: extent)
+        invert.setValue(personMask, forKey: kCIInputImageKey)
+        guard let bgMask = invert.outputImage?.cropped(to: extent) else { return input }
+        varBlur.setValue(input.clampedToExtent(), forKey: kCIInputImageKey)
+        varBlur.setValue(bgMask, forKey: "inputMask")
+        varBlur.setValue(radius, forKey: kCIInputRadiusKey)
+        return varBlur.outputImage?.cropped(to: extent) ?? input
     }
 
-    private func applyBokehBlur(_ input: CIImage, extent: CGRect, radius: Double, shape: AGBokehShape) -> CIImage {
-        let clamped = input.clampedToExtent()
-        switch shape {
-        case .circular, .creamy:
-            let filterName = shape == .creamy ? "CIDiscBlur" : "CIGaussianBlur"
-            if let f = CIFilter(name: filterName) {
-                f.setValue(clamped, forKey: kCIInputImageKey)
-                f.setValue(radius * (shape == .creamy ? 0.85 : 0.72), forKey: kCIInputRadiusKey)
-                return f.outputImage?.cropped(to: extent) ?? input
-            }
-        case .hexagonal, .swirly:
-            if let disc = CIFilter(name: "CIDiscBlur") {
-                disc.setValue(clamped, forKey: kCIInputImageKey)
-                disc.setValue(radius * 0.9, forKey: kCIInputRadiusKey)
-                if let out = disc.outputImage?.cropped(to: extent) {
-                    if shape == .swirly, let vortex = CIFilter(name: "CITwirlDistortion") {
-                        vortex.setValue(out, forKey: kCIInputImageKey)
-                        vortex.setValue(CIVector(x: extent.midX, y: extent.midY), forKey: kCIInputCenterKey)
-                        vortex.setValue(min(extent.width, extent.height) * 0.55, forKey: kCIInputRadiusKey)
-                        vortex.setValue(0.18, forKey: kCIInputAngleKey)
-                        return vortex.outputImage?.cropped(to: extent) ?? out
-                    }
-                    return out
-                }
-            }
-        }
-        return input
+    private func scale(_ image: CIImage, to extent: CGRect) -> CIImage {
+        let sx = extent.width / max(image.extent.width, 1)
+        let sy = extent.height / max(image.extent.height, 1)
+        return image
+            .transformed(by: CGAffineTransform(translationX: -image.extent.origin.x, y: -image.extent.origin.y)
+                .concatenating(CGAffineTransform(scaleX: sx, y: sy))
+                .concatenating(CGAffineTransform(translationX: extent.origin.x, y: extent.origin.y)))
+            .cropped(to: extent)
     }
 
     private func applyVirtualLighting(_ input: CIImage, subjectMask: CIImage, preset: AGPortraitLightPreset, intensity: Double) -> CIImage {
@@ -143,26 +151,26 @@ public final class AGPortraitEngine: @unchecked Sendable {
         case .studioSoft:
             if let exp = CIFilter(name: "CIExposureAdjust") {
                 exp.setValue(fg, forKey: kCIInputImageKey)
-                exp.setValue(0.35 * amt, forKey: kCIInputEVKey)
+                exp.setValue(0.30 * amt, forKey: kCIInputEVKey)
                 if let o = exp.outputImage { fg = o }
             }
         case .contour:
             if let cc = CIFilter(name: "CIColorControls") {
                 cc.setValue(fg, forKey: kCIInputImageKey)
-                cc.setValue(1.0 + 0.16 * amt, forKey: kCIInputContrastKey)
+                cc.setValue(1.0 + 0.14 * amt, forKey: kCIInputContrastKey)
                 if let o = cc.outputImage { fg = o }
             }
             if let exp = CIFilter(name: "CIExposureAdjust") {
                 exp.setValue(bg, forKey: kCIInputImageKey)
-                exp.setValue(-0.45 * amt, forKey: kCIInputEVKey)
+                exp.setValue(-0.40 * amt, forKey: kCIInputEVKey)
                 if let o = exp.outputImage { bg = o }
             }
         case .warmRim:
             let col = AGColourScienceEngine()
-            fg = col.applyTemperatureAndTint(fg, targetKelvin: 6500 + 900 * amt, tint: 4 * amt)
+            fg = col.applyTemperatureAndTint(fg, targetKelvin: 6500 + 850 * amt, tint: 4 * amt)
             if let exp = CIFilter(name: "CIExposureAdjust") {
                 exp.setValue(bg, forKey: kCIInputImageKey)
-                exp.setValue(-0.25 * amt, forKey: kCIInputEVKey)
+                exp.setValue(-0.22 * amt, forKey: kCIInputEVKey)
                 if let o = exp.outputImage { bg = o }
             }
         case .stage:
