@@ -54,7 +54,7 @@ public final class AGVideoEngine: ObservableObject {
 
     /// Chooses native YUV 8-bit (`420f`) for SDR and true 10-bit (`x420`) for HDR HLG / Apple Log / Apple Log 2
     /// so we avoid destructive 10-bit -> 8-bit BGRA truncation!
-    public static func preferredWriterPixelFormat(for colorProfile: AGVideoColorProfile) -> OSType {
+    nonisolated public static func preferredWriterPixelFormat(for colorProfile: AGVideoColorProfile) -> OSType {
         switch colorProfile {
         case .sdr:
             return kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
@@ -66,7 +66,7 @@ public final class AGVideoEngine: ObservableObject {
     /// Resolves output video dimensions respecting physical device orientation, including square
     /// 1:1 sensors (iPhone 17 Pro Max front Center Stage camera) where `width == height` cannot
     /// distinguish upright portrait from landscape!
-    public static func isPortraitOrientation(imageSize: CGSize, deviceOrientation: UIDeviceOrientation) -> Bool {
+    nonisolated public static func isPortraitOrientation(imageSize: CGSize, deviceOrientation: UIDeviceOrientation) -> Bool {
         if abs(imageSize.width - imageSize.height) > 4.0 {
             return imageSize.height > imageSize.width
         }
@@ -78,20 +78,20 @@ public final class AGVideoEngine: ObservableObject {
 
     /// Resolves output video dimensions respecting device orientation so upright portrait recording
     /// does not center-crop ~68% of the frame and matches rotated `CVPixelBuffer`s for zero-copy passthrough.
-    public static func resolvedDimensions(for resolution: AGVideoResolution, portrait: Bool) -> (width: Int, height: Int) {
+    nonisolated public static func resolvedDimensions(for resolution: AGVideoResolution, portrait: Bool) -> (width: Int, height: Int) {
         portrait ? (resolution.height, resolution.width) : (resolution.width, resolution.height)
     }
 
     /// Returns `true` for Apple Log and Apple Log 2 so Core Image skips Rec.709 color conversion
     /// and preserves raw logarithmic code values verbatim during any resize.
-    public static func shouldBypassColorConversion(for colorProfile: AGVideoColorProfile) -> Bool {
+    nonisolated public static func shouldBypassColorConversion(for colorProfile: AGVideoColorProfile) -> Bool {
         colorProfile == .appleLog || colorProfile == .appleLog2
     }
 
     /// Explicit `AVVideoColorPropertiesKey` tagging for HLG and Apple Log.
     /// For Apple Log 2 (Apple Gamut primaries), writer leaves nclc unset so hardware `CVBuffer`
     /// attachments propagated from `AVCaptureVideoDataOutput` remain authoritative instead of mis-tagging BT.2020.
-    public static func preferredColorProperties(for colorProfile: AGVideoColorProfile) -> [String: Any]? {
+    nonisolated public static func preferredColorProperties(for colorProfile: AGVideoColorProfile) -> [String: Any]? {
         switch colorProfile {
         case .sdr, .appleLog2:
             return nil
