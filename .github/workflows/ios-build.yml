@@ -53,7 +53,14 @@ jobs:
       - name: Install XcodeGen
         run: |
           if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
+            echo "Installing prebuilt XcodeGen binary..."
+            if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o /tmp/xcodegen.zip && unzip -q /tmp/xcodegen.zip -d /tmp; then
+              sudo cp /tmp/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+              sudo mkdir -p /usr/local/share/xcodegen
+              sudo cp -R /tmp/xcodegen/share/xcodegen/* /usr/local/share/xcodegen/
+            else
+              brew install xcodegen
+            fi
           fi
           xcodegen --version
 
@@ -104,7 +111,14 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            2>&1 | tee test.log
+            > test.log 2>&1 || {
+              echo "=== XCODEBUILD ERRORS ==="
+              grep -nE "error:|BUILD FAILED|TEST FAILED|fatal error:|Test Case .* failed|XCTAssert" test.log | head -n 120 || true
+              echo "=== TEST.LOG TAIL ==="
+              tail -n 120 test.log || true
+              exit 65
+            }
+          tail -n 40 test.log
 
       - name: Build Release App for Physical iPhone Hardware (arm64)
         run: |
@@ -122,7 +136,14 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             ENABLE_BITCODE=NO \
-            2>&1 | tee build.log
+            > build.log 2>&1 || {
+              echo "=== RELEASE BUILD ERRORS ==="
+              grep -nE "error:|BUILD FAILED|fatal error:" build.log | head -n 120 || true
+              echo "=== BUILD.LOG TAIL ==="
+              tail -n 120 build.log || true
+              exit 65
+            }
+          tail -n 25 build.log
 
       - name: Validate App Bundle & Package Unsigned IPA
         run: |
