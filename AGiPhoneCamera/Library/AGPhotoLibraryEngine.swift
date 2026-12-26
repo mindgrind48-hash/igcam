@@ -1,0 +1,251 @@
+import Foundation
+import Photos
+import UIKit
+import Combine
+
+public struct AGVaultItem: Identifiable, Codable, Equatable, Sendable {
+    public let id: UUID
+    public let createdAt: Date
+    public let fileName: String           // Processed image file (or DNG)
+    public let originalFileName: String   // Untouched original preserved for non-destructive edits!
+    public let rawFileName: String?       // Optional paired Bayer/ProRAW DNG
+    public let isRAW: Bool
+    public let isLivePhoto: Bool
+    public let groupID: UUID?             // Burst / bracket grouping
+    public let groupLabel: String?
+    public var rating: Int                // 0...5 stars
+    public var isFavorite: Bool
+    public var tags: [String]
+    public var lensLabel: String
+    public var iso: Double?
+    public var shutterSeconds: Double?
+    public var fNumber: Double?
+    public var focalLengthMM: Double?
+    public var whiteBalanceKelvin: Double?
+    public var processingMode: AGProcessingMode
+    public var recipe: AGRenderConfiguration
+    public var photoKitLocalIdentifier: String?
+}
+
+/// Manages both PhotoKit saving and AG's non-destructive local vault (preserving original files + JSON edit recipes).
+@MainActor
+public final class AGPhotoLibraryEngine: ObservableObject {
+    @Published public private(set) var items: [AGVaultItem] = []
+    @Published public private(set) var photoAuthorizationStatus: PHAuthorizationStatus = .notDetermined
+    @Published public private(set) var latestThumbnail: UIImage? = nil
+
+    public let vaultDirectory: URL
+    private let indexURL: URL
+
+    public init(directory: URL? = nil) {
+        let root = directory ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("AGVault", isDirectory: true)
+        self.vaultDirectory = root
+        self.indexURL = root.appendingPathComponent("vault_index.json")
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        loadIndex()
+    }
+
+    public func requestPhotoLibraryPermission() async {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        photoAuthorizationStatus = status
+    }
+
+    public func saveCapture(
+        renderedData: Data,
+        originalData: Data,
+        rawData: Data?,
+        format: AGCaptureFormat,
+        livePhotoMovieURL: URL?,
+        lensLabel: String,
+        metadata: AGRAWMetadataSummary?,
+        recipe: AGRenderConfiguration,
+        groupID: UUID? = nil,
+        groupLabel: String? = nil,
+        saveToSystemPhotos: Bool = true
+    ) async -> AGVaultItem {
+        let id = UUID()
+        let ext = format.isRAW ? (renderedData == rawData ? "dng" : "heic") : format.fileExtension
+        let fileName = "\(id.uuidString).\(ext)"
+        let origName = "\(id.uuidString)_orig.\(rawData != nil && rawData == originalData ? "dng" : ext)"
+        let rawName: String? = rawData != nil ? "\(id.uuidString).dng" : nil
+
+        try? renderedData.write(to: vaultDirectory.appendingPathComponent(fileName), options: .atomic)
+        try? originalData.write(to: vaultDirectory.appendingPathComponent(origName), options: .atomic)
+        if let rawData, let rawName {
+            try? rawData.write(to: vaultDirectory.appendingPathComponent(rawName), options: .atomic)
+        }
+
+        // Write JSON sidecar alongside original for portable non-destructive editing
+        if let sidecar = try? JSONEncoder().encode(recipe) {
+            try? sidecar.write(to: vaultDirectory.appendingPathComponent("\(id.uuidString).agrecipe.json"), options: .atomic)
+        }
+
+        var localID: String?
+        if saveToSystemPhotos {
+            localID = await saveToPhotos(
+                primaryData: renderedData,
+                rawData: rawData,
+                livePhotoMovieURL: livePhotoMovieURL
+            )
+        }
+
+        let item = AGVaultItem(
+            id: id,
+            createdAt: Date(),
+            fileName: fileName,
+            originalFileName: origName,
+            rawFileName: rawName,
+            isRAW: rawData != nil || format.isRAW,
+            isLivePhoto: livePhotoMovieURL != nil,
+            groupID: groupID,
+            groupLabel: groupLabel,
+            rating: 0,
+            isFavorite: false,
+            tags: [recipe.processingMode.rawValue, recipe.style.look.shortName],
+            lensLabel: lensLabel,
+            iso: metadata?.iso,
+            shutterSeconds: metadata?.shutterSeconds,
+            fNumber: metadata?.fNumber,
+            focalLengthMM: metadata?.focalLengthMM,
+            whiteBalanceKelvin: recipe.grading.temperatureKelvin,
+            processingMode: recipe.processingMode,
+            recipe: recipe,
+            photoKitLocalIdentifier: localID
+        )
+
+        items.insert(item, at: 0)
+        persistIndex()
+        latestThumbnail = UIImage(data: renderedData) ?? loadThumbnail(for: item)
+        return item
+    }
+
+    public func saveVideoToPhotos(url: URL) async -> Bool {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else { return false }
+        return await withCheckedContinuation { cont in
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+            }) { ok, _ in
+                cont.resume(returning: ok)
+            }
+        }
+    }
+
+    public func urlForRendered(_ item: AGVaultItem) -> URL {
+        vaultDirectory.appendingPathComponent(item.fileName)
+    }
+
+    public func urlForOriginal(_ item: AGVaultItem) -> URL {
+        vaultDirectory.appendingPathComponent(item.originalFileName)
+    }
+
+    public func urlForRAW(_ item: AGVaultItem) -> URL? {
+        item.rawFileName.map { vaultDirectory.appendingPathComponent($0) }
+    }
+
+    public func loadThumbnail(for item: AGVaultItem, maxDimension: CGFloat = 420) -> UIImage? {
+        let url = urlForRendered(item)
+        guard let img = UIImage(contentsOfFile: url.path) else { return nil }
+        let scale = min(1.0, maxDimension / max(img.size.width, img.size.height))
+        if scale >= 1.0 { return img }
+        let newSize = CGSize(width: img.size.width * scale, height: img.size.height * scale)
+        let renderer = UIGraphicsImageRenderer(size: newSize)
+        return renderer.image { _ in img.draw(in: CGRect(origin: .zero, size: newSize)) }
+    }
+
+    public func updateRating(id: UUID, rating: Int) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        items[idx].rating = AGMath.clamp(rating, min: 0, max: 5)
+        persistIndex()
+    }
+
+    public func toggleFavorite(id: UUID) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        items[idx].isFavorite.toggle()
+        persistIndex()
+    }
+
+    public func updateRecipe(id: UUID, recipe: AGRenderConfiguration, updatedRenderedData: Data?) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        items[idx].recipe = recipe
+        if let updatedRenderedData {
+            try? updatedRenderedData.write(to: urlForRendered(items[idx]), options: .atomic)
+        }
+        if let sidecar = try? JSONEncoder().encode(recipe) {
+            try? sidecar.write(to: vaultDirectory.appendingPathComponent("\(id.uuidString).agrecipe.json"), options: .atomic)
+        }
+        persistIndex()
+    }
+
+    public func deleteItem(id: UUID) {
+        guard let item = items.first(where: { $0.id == id }) else { return }
+        try? FileManager.default.removeItem(at: urlForRendered(item))
+        try? FileManager.default.removeItem(at: urlForOriginal(item))
+        if let raw = urlForRAW(item) { try? FileManager.default.removeItem(at: raw) }
+        items.removeAll { $0.id == id }
+        persistIndex()
+    }
+
+    public func filteredItems(searchText: String, favoritesOnly: Bool, rawOnly: Bool, minRating: Int) -> [AGVaultItem] {
+        items.filter { item in
+            if favoritesOnly && !item.isFavorite { return false }
+            if rawOnly && !item.isRAW { return false }
+            if item.rating < minRating { return false }
+            let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !q.isEmpty {
+                let haystack = ([item.lensLabel, item.processingMode.rawValue, item.recipe.style.look.rawValue] + item.tags)
+                    .joined(separator: " ").lowercased()
+                if !haystack.contains(q) { return false }
+            }
+            return true
+        }
+    }
+
+    private func saveToPhotos(primaryData: Data, rawData: Data?, livePhotoMovieURL: URL?) async -> String? {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else { return nil }
+        var placeholderID: String?
+        let ok: Bool = await withCheckedContinuation { cont in
+            PHPhotoLibrary.shared().performChanges({
+                let req = PHAssetCreationRequest.forAsset()
+                if let rawData, rawData != primaryData {
+                    req.addResource(with: .photo, data: primaryData, options: nil)
+                    let opt = PHAssetResourceCreationOptions()
+                    opt.shouldMoveFile = false
+                    req.addResource(with: .alternatePhoto, data: rawData, options: opt)
+                } else {
+                    req.addResource(with: .photo, data: primaryData, options: nil)
+                }
+                if let movie = livePhotoMovieURL {
+                    let opt = PHAssetResourceCreationOptions()
+                    opt.shouldMoveFile = false
+                    req.addResource(with: .pairedVideo, fileURL: movie, options: opt)
+                }
+                placeholderID = req.placeholderForCreatedAsset?.localIdentifier
+            }) { success, error in
+                if let error { AGLogger.library.error("PhotoKit save failed: \(error.localizedDescription)") }
+                cont.resume(returning: success)
+            }
+        }
+        return ok ? placeholderID : nil
+    }
+
+    private func loadIndex() {
+        guard let data = try? Data(contentsOf: indexURL),
+              let decoded = try? JSONDecoder().decode([AGVaultItem].self, from: data) else {
+            items = []
+            return
+        }
+        items = decoded.sorted { $0.createdAt > $1.createdAt }
+        if let first = items.first {
+            latestThumbnail = loadThumbnail(for: first, maxDimension: 180)
+        }
+    }
+
+    private func persistIndex() {
+        if let data = try? JSONEncoder().encode(items) {
+            try? data.write(to: indexURL, options: .atomic)
+        }
+    }
+}

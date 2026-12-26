@@ -1,0 +1,114 @@
+import XCTest
+import CoreImage
+@testable import igcam
+
+final class IGCamTests: XCTestCase {
+    func testDevicePointMappingForSquareFrontSensorAndRearSensor() {
+        // iPhone 17 Pro Max square Center Stage front sensor in portrait has rotationAngle = 0°
+        let p = CGPoint(x: 0.25, y: 0.40)
+
+        let front0Mirrored = AGMath.devicePointForViewPoint(p, rotationAngle: 0, isMirrored: true)
+        XCTAssertEqual(front0Mirrored.x, 0.75, accuracy: 0.001)
+        XCTAssertEqual(front0Mirrored.y, 0.40, accuracy: 0.001)
+
+        let front0Unmirrored = AGMath.devicePointForViewPoint(p, rotationAngle: 0, isMirrored: false)
+        XCTAssertEqual(front0Unmirrored.x, 0.25, accuracy: 0.001)
+        XCTAssertEqual(front0Unmirrored.y, 0.40, accuracy: 0.001)
+
+        // Rear camera in portrait typically uses rotationAngle = 90°
+        let rear90 = AGMath.devicePointForViewPoint(p, rotationAngle: 90, isMirrored: false)
+        XCTAssertEqual(rear90.x, 0.40, accuracy: 0.001)
+        XCTAssertEqual(rear90.y, 0.75, accuracy: 0.001)
+
+        // Landscape angles
+        let rot180 = AGMath.devicePointForViewPoint(p, rotationAngle: 180, isMirrored: false)
+        XCTAssertEqual(rot180.x, 0.75, accuracy: 0.001)
+        XCTAssertEqual(rot180.y, 0.60, accuracy: 0.001)
+
+        let rot270 = AGMath.devicePointForViewPoint(p, rotationAngle: 270, isMirrored: false)
+        XCTAssertEqual(rot270.x, 0.60, accuracy: 0.001)
+        XCTAssertEqual(rot270.y, 0.25, accuracy: 0.001)
+    }
+
+    func testGCamFaceRetouchPresets() {
+        var beauty = AGBeautySettings()
+        beauty.apply(preset: .natural)
+        XCTAssertTrue(beauty.isEnabled)
+        XCTAssertGreaterThan(beauty.skinTexture, beauty.skinSmoothing, "Natural preset should prioritize pore retention over smoothing")
+
+        beauty.apply(preset: .smooth)
+        XCTAssertTrue(beauty.isEnabled)
+        XCTAssertGreaterThan(beauty.skinSmoothing, 0.6)
+
+        beauty.apply(preset: .off)
+        XCTAssertFalse(beauty.isEnabled)
+        XCTAssertFalse(beauty.hasActiveEffect)
+    }
+
+    func testConfigPresetJSONRoundTrip() throws {
+        var cfg = AGRenderConfiguration.naturalDefault
+        cfg.dualExposureHighlights = -0.35
+        cfg.dualExposureShadows = 0.45
+        cfg.beauty.apply(preset: .natural)
+        cfg.style.look = .igTrueSkin
+
+        let preset = IGConfigPreset(
+            name: "Daylight Portrait",
+            renderConfig: cfg,
+            preferredCaptureFormat: .heif,
+            preferredAspectRatio: .threeFour
+        )
+        let data = try JSONEncoder().encode(preset)
+        let decoded = try JSONDecoder().decode(IGConfigPreset.self, from: data)
+        XCTAssertEqual(decoded.name, "Daylight Portrait")
+        XCTAssertEqual(decoded.renderConfig.dualExposureHighlights, -0.35, accuracy: 0.001)
+        XCTAssertEqual(decoded.renderConfig.dualExposureShadows, 0.45, accuracy: 0.001)
+        XCTAssertEqual(decoded.renderConfig.style.look, .igTrueSkin)
+        XCTAssertEqual(decoded.preferredAspectRatio, .threeFour)
+    }
+
+    func testTopShotSharpnessRanksSharpFrameHigher() {
+        let w = 16, h = 16
+        let flat = [UInt8](repeating: 120, count: w * h * 4)
+        var sharp = flat
+        for y in 4..<12 {
+            for x in 4..<12 {
+                let v: UInt8 = ((x + y) % 2 == 0) ? 245 : 15
+                let off = (y * w + x) * 4
+                sharp[off] = v; sharp[off + 1] = v; sharp[off + 2] = v; sharp[off + 3] = 255
+            }
+        }
+        let sFlat = IGTopShotAnalyzer.computeSharpness(bytes: flat, width: w, height: h)
+        let sSharp = IGTopShotAnalyzer.computeSharpness(bytes: sharp, width: w, height: h)
+        XCTAssertGreaterThan(sSharp, sFlat + 50.0)
+    }
+
+    func testSuperRes24MPHonestLabeling() {
+        // Simulated 18MP front photo (4242x4242 ≈ 17.99MP)
+        let img18 = CIImage(color: .gray).cropped(to: CGRect(x: 0, y: 0, width: 4242, height: 4242))
+        let res18 = IGSuperResEngine.upscaleTo24MPIfNeeded(img18)
+        XCTAssertTrue(res18.wasUpscaled)
+        XCTAssertTrue(res18.label.contains("Upscaled"))
+
+        // Simulated native 24MP photo (5712x4284 ≈ 24.47MP)
+        let img24 = CIImage(color: .gray).cropped(to: CGRect(x: 0, y: 0, width: 5712, height: 4284))
+        let res24 = IGSuperResEngine.upscaleTo24MPIfNeeded(img24)
+        XCTAssertFalse(res24.wasUpscaled)
+        XCTAssertTrue(res24.label.contains("Native"))
+    }
+
+    func testAstroTripodDetection() {
+        XCTAssertTrue(IGAstrophotographyEngine.isTripodSteady(stabilityScore: 0.98))
+        XCTAssertFalse(IGAstrophotographyEngine.isTripodSteady(stabilityScore: 0.72))
+    }
+
+    func testStyles3BridgeHandlesInvalidDataGracefully() {
+        let bridge = IGStyles3Bridge()
+        XCTAssertEqual(bridge.eligibility(of: Data("not-a-heic".utf8)), .unsupported)
+    }
+
+    func testBundledStylePortDonorProfilesExist() {
+        XCTAssertNotNil(Bundle.main.url(forResource: "manifest", withExtension: "json", subdirectory: "Profiles/48-12"))
+        XCTAssertNotNil(Bundle.main.url(forResource: "manifest", withExtension: "json", subdirectory: "Profiles/45-15"))
+    }
+}

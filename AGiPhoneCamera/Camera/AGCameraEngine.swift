@@ -1,0 +1,962 @@
+import Foundation
+import AVFoundation
+import CoreImage
+import CoreMedia
+import Combine
+import UIKit
+
+@MainActor
+public final class AGCameraEngine: NSObject, ObservableObject {
+    // MARK: Published State
+    @Published public private(set) var isRunning = false
+    @Published public private(set) var isAuthorized = false
+    @Published public private(set) var authorizationMessage: String? = nil
+    @Published public private(set) var capabilityReport: AGDeviceCapabilityReport
+    @Published public private(set) var activeLens: AGLensDescriptor?
+    @Published public private(set) var activePhysicalCameraName: String = "24mm Main"
+    @Published public private(set) var activePosition: AVCaptureDevice.Position = .back
+    @Published public private(set) var activeVideoRotationAngle: CGFloat = 90.0
+    @Published public private(set) var activeIsMirrored: Bool = false
+    @Published public private(set) var frontMaxNativeMegapixels: Int = 12
+    @Published public private(set) var frontSupportsDynamicAspectRatio: Bool = false
+    @Published public private(set) var frontSupportsSmartFraming: Bool = false
+    @Published public private(set) var activeDynamicAspectRatioLabel: String = "Default"
+    @Published public private(set) var zoomFactor: CGFloat = 1.0
+    @Published public private(set) var minZoomFactor: CGFloat = 1.0
+    @Published public private(set) var maxZoomFactor: CGFloat = 10.0
+    @Published public private(set) var isLensLocked: Bool = false
+
+    // Live Exposure / Focus / WB Readouts
+    @Published public private(set) var currentISO: Float = 100
+    @Published public private(set) var minISO: Float = 32
+    @Published public private(set) var maxISO: Float = 3200
+    @Published public private(set) var currentShutterSeconds: Double = 1.0 / 125.0
+    @Published public private(set) var minShutterSeconds: Double = 1.0 / 12000.0
+    @Published public private(set) var maxShutterSeconds: Double = 1.0
+    @Published public private(set) var exposureBias: Float = 0.0
+    @Published public private(set) var minExposureBias: Float = -3.0
+    @Published public private(set) var maxExposureBias: Float = 3.0
+    @Published public private(set) var currentWhiteBalanceKelvin: Double = 5500
+    @Published public private(set) var currentWhiteBalanceTint: Double = 0
+    @Published public private(set) var currentLensPosition: Float = 0.5
+    @Published public private(set) var exposureMode: AGExposureMode = .auto
+    @Published public private(set) var whiteBalancePreset: AGWhiteBalancePreset = .auto
+    @Published public private(set) var isManualFocusActive = false
+    @Published public private(set) var isAELocked = false
+    @Published public private(set) var isAFLocked = false
+    @Published public private(set) var flashMode: AGFlashMode = .off
+    @Published public private(set) var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
+    @Published public private(set) var activePixelFormatName: String = "YUV 420f"
+    @Published public private(set) var liveHistogram: AGHistogramData = .empty()
+    @Published public private(set) var previewFPS: Double = 0.0
+    @Published public private(set) var droppedFrames: Int = 0
+    @Published public private(set) var lastFrameError: String? = nil
+
+    // Reticles (normalized 0...1 view coordinates)
+    @Published public var focusPoint: CGPoint? = nil
+    @Published public var exposurePoint: CGPoint? = nil
+
+    // Public capture outputs (accessed carefully on sessionQueue by AGCaptureEngine/AGVideoEngine)
+    public let session = AVCaptureSession()
+    public let photoOutput = AVCapturePhotoOutput()
+    public let videoDataOutput = AVCaptureVideoDataOutput()
+    public let depthDataOutput = AVCaptureDepthDataOutput()
+    public let audioDataOutput = AVCaptureAudioDataOutput()
+    public let sessionQueue = DispatchQueue(label: "com.mindgrind.agiphonecamera.session", qos: .userInitiated)
+    public let videoDataQueue = DispatchQueue(label: "com.mindgrind.agiphonecamera.videodata", qos: .userInteractive)
+
+    // Frame consumer callback (for live preview, long exposure, panorama, video recording)
+    nonisolated(unsafe) public var onVideoFrame: ((CVPixelBuffer, CMTime) -> Void)?
+    public var onAudioSample: ((CMSampleBuffer) -> Void)?
+    nonisolated(unsafe) public var onDepthFrame: ((AVDepthData, CMTime) -> Void)?
+
+    private var activeInput: AVCaptureDeviceInput?
+    private var audioInput: AVCaptureDeviceInput?
+    private var currentDevice: AVCaptureDevice?
+    private var isConfigured = false
+    private let histogramAnalyzer = AGMonitoringAnalyzer(binCount: 64)
+    nonisolated(unsafe) private var frameCounter = 0
+    nonisolated(unsafe) private var fpsWindowStart = CFAbsoluteTimeGetCurrent()
+    private var telemetryObservers: [NSKeyValueObservation] = []
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var rotationObserver: NSKeyValueObservation?
+    private var smartFramingObserver: NSKeyValueObservation?
+    private var thermalObserver: NSObjectProtocol?
+    private var currentMirrorFrontPreference: Bool = true
+    private var currentRotationAngle: CGFloat = 90.0
+    private var currentIsMirrored: Bool = false
+    private var targetExposureMode: AGExposureMode = .auto
+    private var targetISO: Float = 100
+    private var targetShutter: Double = 1.0 / 125.0
+
+    public override init() {
+        self.capabilityReport = AGCapabilityManager.shared.probeCapabilities()
+        super.init()
+        thermalObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.thermalState = ProcessInfo.processInfo.thermalState
+            }
+        }
+    }
+
+    deinit {
+        if let thermalObserver {
+            NotificationCenter.default.removeObserver(thermalObserver)
+        }
+        rotationObserver?.invalidate()
+        smartFramingObserver?.invalidate()
+        telemetryObservers.removeAll()
+    }
+
+    // MARK: Authorization & Startup
+
+    public func requestPermissionsAndStart() async {
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        switch status {
+        case .authorized:
+            isAuthorized = true
+            startSession()
+        case .notDetermined:
+            let granted = await AVCaptureDevice.requestAccess(for: .video)
+            isAuthorized = granted
+            if granted {
+                _ = await AVCaptureDevice.requestAccess(for: .audio)
+                startSession()
+            } else {
+                authorizationMessage = "Camera access denied. Enable it in Settings > Privacy > Camera."
+            }
+        default:
+            isAuthorized = false
+            authorizationMessage = "Camera access denied. Enable it in Settings > Privacy > Camera."
+        }
+    }
+
+    public func startSession() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if !self.isConfigured {
+                self.configureSessionLocked(position: .back, lensID: nil)
+            }
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+            let running = self.session.isRunning
+            let report = AGCapabilityManager.shared.probeCapabilities(photoOutput: self.photoOutput)
+            Task { @MainActor [weak self] in
+                self?.isRunning = running
+                self?.capabilityReport = report
+            }
+        }
+    }
+
+    public func stopSession() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
+            Task { @MainActor [weak self] in
+                self?.isRunning = false
+            }
+        }
+    }
+
+    // MARK: Session Configuration (Serial Queue Only)
+
+    private func configureSessionLocked(position: AVCaptureDevice.Position, lensID: String?) {
+        session.beginConfiguration()
+        defer {
+            session.commitConfiguration()
+            isConfigured = true
+        }
+
+        session.sessionPreset = .photo
+
+        if let existing = activeInput {
+            session.removeInput(existing)
+            activeInput = nil
+        }
+
+        guard let device = selectDevice(position: position, lensID: lensID) else {
+            AGLogger.camera.error("No suitable AVCaptureDevice found for position \(position.rawValue)")
+            return
+        }
+
+        guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else {
+            AGLogger.camera.error("Unable to create AVCaptureDeviceInput for \(device.localizedName)")
+            return
+        }
+        session.addInput(input)
+        activeInput = input
+        currentDevice = device
+
+        // Select the highest-resolution still-photo format exposed by Apple for this sensor.
+        // On iPhone 17 Pro Max's square Center Stage front camera, this unlocks the full native
+        // resolution (18MP, or up to 24MP if exposed in supportedMaxPhotoDimensions) instead of
+        // letting the default `.photo` preset pick a smaller cropped mode.
+        selectHighestResolutionPhotoFormatLocked(for: device)
+
+        // Audio input for video mode (non-fatal if absent)
+        if audioInput == nil,
+           let mic = AVCaptureDevice.default(for: .audio),
+           let micIn = try? AVCaptureDeviceInput(device: mic),
+           session.canAddInput(micIn) {
+            session.addInput(micIn)
+            audioInput = micIn
+        }
+
+        // Outputs
+        if !session.outputs.contains(photoOutput), session.canAddOutput(photoOutput) {
+            session.addOutput(photoOutput)
+            photoOutput.maxPhotoQualityPrioritization = .quality
+            photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
+            photoOutput.isLivePhotoCaptureEnabled = photoOutput.isLivePhotoCaptureSupported
+            photoOutput.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliverySupported
+            photoOutput.isResponsiveCaptureEnabled = photoOutput.isResponsiveCaptureSupported
+            photoOutput.isFastCapturePrioritizationEnabled = photoOutput.isFastCapturePrioritizationSupported
+            let mattes = photoOutput.availableSemanticSegmentationMatteTypes
+            if !mattes.isEmpty {
+                photoOutput.enabledSemanticSegmentationMatteTypes = mattes
+            }
+        } else {
+            photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
+            photoOutput.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliverySupported
+        }
+
+        if !session.outputs.contains(videoDataOutput), session.canAddOutput(videoDataOutput) {
+            session.addOutput(videoDataOutput)
+            videoDataOutput.alwaysDiscardsLateVideoFrames = true
+            videoDataOutput.setSampleBufferDelegate(self, queue: videoDataQueue)
+        }
+        applyPreferredPixelFormat(prefer10Bit: false)
+
+        if !session.outputs.contains(audioDataOutput), session.canAddOutput(audioDataOutput) {
+            session.addOutput(audioDataOutput)
+            audioDataOutput.setSampleBufferDelegate(self, queue: videoDataQueue)
+        }
+
+        if device.formats.contains(where: { !$0.supportedDepthDataFormats.isEmpty }) {
+            if !session.outputs.contains(depthDataOutput), session.canAddOutput(depthDataOutput) {
+                session.addOutput(depthDataOutput)
+                depthDataOutput.isFilteringEnabled = true
+                depthDataOutput.setDelegate(self, callbackQueue: videoDataQueue)
+            }
+        }
+
+        // Dynamic rotation via AVCaptureDevice.RotationCoordinator (fixes iPhone 17 Pro Max
+        // square Center Stage front camera where portrait horizon angle is 0°, NOT 90°!).
+        configureRotationCoordinatorLocked(for: device, position: position)
+
+        // Ensure zoom always resets to full uncropped FOV on camera switch (no stuck zoom crop!)
+        do {
+            try device.lockForConfiguration()
+            device.cancelVideoZoomRamp()
+            let baseZoom = max(1.0, device.minAvailableVideoZoomFactor)
+            device.videoZoomFactor = baseZoom
+            device.unlockForConfiguration()
+        } catch {
+            AGLogger.camera.error("Failed resetting zoom on camera switch: \(error.localizedDescription)")
+        }
+
+        // Physical Camera Control (iPhone 17 Pro Max side button) when supported
+        if #available(iOS 18.0, *), session.supportsControls {
+            configureCameraControls(for: device)
+        }
+
+        let maxDim = AGCapabilityManager.maxPhotoDimensions(for: device)
+        if maxDim.width > 0 {
+            photoOutput.maxPhotoDimensions = maxDim
+        }
+
+        observeDeviceTelemetry(device)
+        publishDeviceMetadata(device)
+    }
+
+    private func selectHighestResolutionPhotoFormatLocked(for device: AVCaptureDevice) {
+        var bestFormat: AVCaptureDevice.Format?
+        var bestPixels: Int64 = 0
+        var bestVideoPixels: Int64 = 0
+        var bestHasDynamicRatio = false
+
+        for fmt in device.formats {
+            let maxDim = fmt.supportedMaxPhotoDimensions.max {
+                Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height)
+            }
+            let photoPixels = Int64(maxDim?.width ?? 0) * Int64(maxDim?.height ?? 0)
+            let vDims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+            let videoPixels = Int64(vDims.width) * Int64(vDims.height)
+
+            var hasDyn = false
+            if #available(iOS 26.0, *) {
+                hasDyn = !fmt.supportedDynamicAspectRatios.isEmpty
+            }
+
+            // Prefer formats that support the highest photo MP; break ties by dynamic aspect ratio (square sensor)
+            // then video preview resolution so the live viewfinder stays crisp and uncropped.
+            let isBetter: Bool
+            if photoPixels != bestPixels {
+                isBetter = photoPixels > bestPixels
+            } else if hasDyn != bestHasDynamicRatio {
+                isBetter = hasDyn
+            } else {
+                isBetter = videoPixels > bestVideoPixels
+            }
+
+            if isBetter {
+                bestFormat = fmt
+                bestPixels = photoPixels
+                bestVideoPixels = videoPixels
+                bestHasDynamicRatio = hasDyn
+            }
+        }
+
+        if let bestFormat {
+            do {
+                try device.lockForConfiguration()
+                device.activeFormat = bestFormat
+                device.unlockForConfiguration()
+            } catch {
+                AGLogger.camera.error("Unable to apply max photo format: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func configureRotationCoordinatorLocked(for device: AVCaptureDevice, position: AVCaptureDevice.Position) {
+        rotationObserver?.invalidate()
+        rotationObserver = nil
+
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
+        rotationCoordinator = coordinator
+
+        let applyAngle: (CGFloat) -> Void = { [weak self] angle in
+            guard let self else { return }
+            let mirror = (position == .front) && self.currentMirrorFrontPreference
+            self.currentRotationAngle = angle
+            self.currentIsMirrored = mirror
+
+            if let conn = self.videoDataOutput.connection(with: .video) {
+                if conn.isVideoRotationAngleSupported(angle) {
+                    conn.videoRotationAngle = angle
+                }
+                if conn.isVideoMirroringSupported {
+                    conn.isVideoMirrored = mirror
+                }
+            }
+            if let photoConn = self.photoOutput.connection(with: .video) {
+                if photoConn.isVideoRotationAngleSupported(angle) {
+                    photoConn.videoRotationAngle = angle
+                }
+                if photoConn.isVideoMirroringSupported {
+                    photoConn.isVideoMirrored = mirror
+                }
+            }
+            Task { @MainActor [weak self] in
+                self?.activeVideoRotationAngle = angle
+                self?.activeIsMirrored = mirror
+            }
+        }
+
+        applyAngle(coordinator.videoRotationAngleForHorizonLevelCapture)
+
+        rotationObserver = coordinator.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.new]) { [weak self] _, change in
+            guard let self, let angle = change.newValue else { return }
+            self.sessionQueue.async {
+                applyAngle(angle)
+            }
+        }
+    }
+
+    public func setMirrorFrontCamera(_ mirror: Bool) {
+        currentMirrorFrontPreference = mirror
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            let activeMirrored = (device.position == .front) && mirror
+            self.currentIsMirrored = activeMirrored
+            if let conn = self.videoDataOutput.connection(with: .video), conn.isVideoMirroringSupported {
+                conn.isVideoMirrored = activeMirrored
+            }
+            if let photoConn = self.photoOutput.connection(with: .video), photoConn.isVideoMirroringSupported {
+                photoConn.isVideoMirrored = activeMirrored
+            }
+            Task { @MainActor [weak self] in
+                self?.activeIsMirrored = activeMirrored
+            }
+        }
+    }
+
+    /// Configures dynamic aspect ratio on square Center Stage sensors (iOS 26+) without tearing down the session.
+    public func applyDynamicAspectRatio(_ aspect: AGAspectRatio) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            if #available(iOS 26.0, *) {
+                let supported = device.activeFormat.supportedDynamicAspectRatios
+                guard !supported.isEmpty else {
+                    Task { @MainActor [weak self] in self?.activeDynamicAspectRatioLabel = "Crop" }
+                    return
+                }
+                let desired: AVCaptureDevice.AspectRatio
+                switch aspect {
+                case .oneOne: desired = .ratio1x1
+                case .threeFour: desired = .ratio3x4
+                case .fourThree: desired = .ratio4x3
+                case .sixteenNine: desired = .ratio16x9
+                default: desired = .ratio3x4
+                }
+                let chosen = supported.contains(desired) ? desired : (supported.first ?? desired)
+                do {
+                    try device.lockForConfiguration()
+                    device.setDynamicAspectRatio(chosen, completionHandler: nil)
+                    device.unlockForConfiguration()
+                    Task { @MainActor [weak self] in
+                        self?.activeDynamicAspectRatioLabel = aspect.rawValue
+                    }
+                } catch {
+                    AGLogger.camera.error("Dynamic aspect ratio error: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    /// Enables or disables Center Stage auto-framing via `AVCaptureSmartFramingMonitor` (iOS 26+).
+    public func setSmartFramingEnabled(_ enabled: Bool) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            self.smartFramingObserver?.invalidate()
+            self.smartFramingObserver = nil
+
+            if #available(iOS 26.0, *), let monitor = device.smartFramingMonitor {
+                do {
+                    try device.lockForConfiguration()
+                    if enabled && !monitor.supportedFramings.isEmpty {
+                        monitor.enabledFramings = monitor.supportedFramings
+                        try monitor.startMonitoring()
+                        self.smartFramingObserver = monitor.observe(\.recommendedFraming, options: [.new]) { [weak self] mon, _ in
+                            guard let self, let rec = mon.recommendedFraming else { return }
+                            self.sessionQueue.async {
+                                guard let dev = self.currentDevice else { return }
+                                do {
+                                    try dev.lockForConfiguration()
+                                    if dev.activeFormat.supportedDynamicAspectRatios.contains(rec.aspectRatio) {
+                                        dev.setDynamicAspectRatio(rec.aspectRatio, completionHandler: nil)
+                                    }
+                                    let clampedZ = AGMath.clamp(rec.zoomFactor, min: dev.minAvailableVideoZoomFactor, max: dev.maxAvailableVideoZoomFactor)
+                                    dev.ramp(toVideoZoomFactor: clampedZ, withRate: 6.0)
+                                    dev.unlockForConfiguration()
+                                    Task { @MainActor [weak self] in self?.zoomFactor = clampedZ }
+                                } catch {}
+                            }
+                        }
+                    } else {
+                        monitor.stopMonitoring()
+                    }
+                    device.unlockForConfiguration()
+                } catch {
+                    AGLogger.camera.error("Smart framing toggle error: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    @available(iOS 18.0, *)
+    private func configureCameraControls(for device: AVCaptureDevice) {
+        for ctrl in session.controls {
+            session.removeControl(ctrl)
+        }
+        let zoomSlider = AVCaptureSystemZoomSlider(device: device)
+        let biasSlider = AVCaptureSystemExposureBiasSlider(device: device)
+        if session.canAddControl(zoomSlider) { session.addControl(zoomSlider) }
+        if session.canAddControl(biasSlider) { session.addControl(biasSlider) }
+    }
+
+    private func applyPreferredPixelFormat(prefer10Bit: Bool) {
+        let available = videoDataOutput.availableVideoPixelFormatTypes
+        let chosen = AGCapabilityManager.preferredPixelFormat(from: available, prefer10Bit: prefer10Bit)
+        videoDataOutput.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: chosen
+        ]
+        let name: String
+        switch chosen {
+        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: name = "10-bit YUV (x420)"
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: name = "YUV 420f"
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: name = "YUV 420v"
+        default: name = "32BGRA"
+        }
+        Task { @MainActor [weak self] in
+            self?.activePixelFormatName = name
+        }
+    }
+
+    private func selectDevice(position: AVCaptureDevice.Position, lensID: String?) -> AVCaptureDevice? {
+        if let lensID {
+            let cleanID = lensID.replacingOccurrences(of: "_2x_crop", with: "").replacingOccurrences(of: "_8x_crop", with: "")
+            if let exact = AVCaptureDevice(uniqueID: cleanID) {
+                return exact
+            }
+        }
+        if position == .front {
+            return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+                ?? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
+        }
+        return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+    }
+
+    private func observeDeviceTelemetry(_ device: AVCaptureDevice) {
+        telemetryObservers.removeAll()
+        telemetryObservers.append(
+            device.observe(\.iso, options: [.new]) { [weak self] dev, _ in
+                let iso = dev.iso
+                Task { @MainActor [weak self] in self?.currentISO = iso }
+            }
+        )
+        telemetryObservers.append(
+            device.observe(\.exposureDuration, options: [.new]) { [weak self] dev, _ in
+                let sec = CMTimeGetSeconds(dev.exposureDuration)
+                Task { @MainActor [weak self] in self?.currentShutterSeconds = sec }
+            }
+        )
+        telemetryObservers.append(
+            device.observe(\.lensPosition, options: [.new]) { [weak self] dev, _ in
+                let pos = dev.lensPosition
+                Task { @MainActor [weak self] in self?.currentLensPosition = pos }
+            }
+        )
+    }
+
+    private func publishDeviceMetadata(_ device: AVCaptureDevice) {
+        let minIso = device.activeFormat.minISO
+        let maxIso = device.activeFormat.maxISO
+        let minDur = CMTimeGetSeconds(device.activeFormat.minExposureDuration)
+        let maxDur = CMTimeGetSeconds(device.activeFormat.maxExposureDuration)
+        let minBias = device.minExposureTargetBias
+        let maxBias = device.maxExposureTargetBias
+        let minZ = device.minAvailableVideoZoomFactor
+        let maxZ = min(device.maxAvailableVideoZoomFactor, 25.0)
+        let name = device.localizedName
+        let pos = device.position
+        let maxDim = AGCapabilityManager.maxPhotoDimensions(for: device)
+        let mp = Int((Double(maxDim.width) * Double(maxDim.height) / 1_000_000.0).rounded())
+        var dynSupported = false
+        var smartSupported = false
+        if #available(iOS 26.0, *) {
+            dynSupported = !device.activeFormat.supportedDynamicAspectRatios.isEmpty
+            smartSupported = (device.smartFramingMonitor != nil)
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.activePosition = pos
+            self.activePhysicalCameraName = name
+            self.minISO = minIso
+            self.maxISO = maxIso
+            self.minShutterSeconds = max(1.0 / 64000.0, minDur)
+            self.maxShutterSeconds = min(2.0, maxDur)
+            self.minExposureBias = minBias
+            self.maxExposureBias = maxBias
+            self.minZoomFactor = minZ
+            self.maxZoomFactor = maxZ
+            self.zoomFactor = device.videoZoomFactor
+            if pos == .front {
+                self.frontMaxNativeMegapixels = max(12, mp)
+                self.frontSupportsDynamicAspectRatio = dynSupported
+                self.frontSupportsSmartFraming = smartSupported
+            }
+        }
+    }
+
+    // MARK: Lens Switching & Zoom
+
+    public func selectLens(_ lens: AGLensDescriptor) {
+        AGHaptics.detent()
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            let targetPos = lens.position
+            let samePhysical = (self.currentDevice?.uniqueID == lens.id.replacingOccurrences(of: "_2x_crop", with: "").replacingOccurrences(of: "_8x_crop", with: ""))
+            if !samePhysical {
+                self.configureSessionLocked(position: targetPos, lensID: lens.id)
+            }
+            if let device = self.currentDevice {
+                do {
+                    try device.lockForConfiguration()
+                    let z = AGMath.clamp(lens.zoomFactor, min: device.minAvailableVideoZoomFactor, max: device.maxAvailableVideoZoomFactor)
+                    device.videoZoomFactor = z
+                    device.unlockForConfiguration()
+                    Task { @MainActor [weak self] in
+                        self?.activeLens = lens
+                        self?.zoomFactor = z
+                    }
+                } catch {
+                    AGLogger.camera.error("Failed to set lens zoom: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    public func toggleFrontRearCamera() {
+        AGHaptics.detent()
+        let nextPos: AVCaptureDevice.Position = (activePosition == .back) ? .front : .back
+        sessionQueue.async { [weak self] in
+            self?.configureSessionLocked(position: nextPos, lensID: nil)
+        }
+    }
+
+    public func setLensLocked(_ locked: Bool) {
+        isLensLocked = locked
+        AGHaptics.softTap()
+    }
+
+    public func setZoomFactor(_ factor: CGFloat, animated: Bool = false) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            let clamped = AGMath.clamp(factor, min: device.minAvailableVideoZoomFactor, max: min(device.maxAvailableVideoZoomFactor, 25.0))
+            do {
+                try device.lockForConfiguration()
+                if animated {
+                    device.ramp(toVideoZoomFactor: clamped, withRate: 14.0)
+                } else {
+                    device.cancelVideoZoomRamp()
+                    device.videoZoomFactor = clamped
+                }
+                device.unlockForConfiguration()
+                Task { @MainActor [weak self] in self?.zoomFactor = clamped }
+            } catch {
+                AGLogger.camera.error("Zoom error: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: Manual Exposure, Focus, WB, Flash
+
+    public func setExposureMode(_ mode: AGExposureMode) {
+        exposureMode = mode
+        targetExposureMode = mode
+        applyManualExposure(iso: currentISO, shutterSeconds: currentShutterSeconds)
+    }
+
+    public func applyManualExposure(iso: Float, shutterSeconds: Double) {
+        targetISO = iso
+        targetShutter = shutterSeconds
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            let clampedISO = AGMath.clamp(iso, min: device.activeFormat.minISO, max: device.activeFormat.maxISO)
+            let clampedDur = AGMath.clamp(
+                shutterSeconds,
+                min: CMTimeGetSeconds(device.activeFormat.minExposureDuration),
+                max: CMTimeGetSeconds(device.activeFormat.maxExposureDuration)
+            )
+            let cmDur = CMTimeMakeWithSeconds(clampedDur, preferredTimescale: 1_000_000)
+
+            do {
+                try device.lockForConfiguration()
+                switch self.targetExposureMode {
+                case .auto:
+                    if device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
+                case .manual:
+                    if device.isExposureModeSupported(.custom) {
+                        device.setExposureModeCustom(duration: cmDur, iso: clampedISO)
+                    }
+                case .shutterPriority:
+                    if device.isExposureModeSupported(.custom) {
+                        device.setExposureModeCustom(duration: cmDur, iso: AVCaptureDevice.currentISO)
+                    }
+                case .isoPriority:
+                    if device.isExposureModeSupported(.custom) {
+                        device.setExposureModeCustom(duration: AVCaptureDevice.currentExposureDuration, iso: clampedISO)
+                    }
+                }
+                device.unlockForConfiguration()
+            } catch {
+                AGLogger.camera.error("Exposure config error: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func setExposureBias(_ ev: Float) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            let clamped = AGMath.clamp(ev, min: device.minExposureTargetBias, max: device.maxExposureTargetBias)
+            do {
+                try device.lockForConfiguration()
+                device.setExposureTargetBias(clamped)
+                device.unlockForConfiguration()
+                Task { @MainActor [weak self] in self?.exposureBias = clamped }
+            } catch {
+                AGLogger.camera.error("EV bias error: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func setManualFocus(lensPosition: Float) {
+        isManualFocusActive = true
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice,
+                  device.isFocusModeSupported(.locked) else { return }
+            let clamped = AGMath.clamp(lensPosition, min: 0.0, max: 1.0)
+            do {
+                try device.lockForConfiguration()
+                device.setFocusModeLocked(lensPosition: clamped)
+                device.unlockForConfiguration()
+                Task { @MainActor [weak self] in self?.currentLensPosition = clamped }
+            } catch {
+                AGLogger.camera.error("Manual focus error: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func setAutoFocus() {
+        isManualFocusActive = false
+        isAFLocked = false
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                }
+                device.unlockForConfiguration()
+            } catch {
+                AGLogger.camera.error("Autofocus error: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func setFocusAndExposurePoint(_ point: CGPoint, lockAF: Bool = false, lockAE: Bool = false) {
+        focusPoint = point
+        exposurePoint = point
+        setSeparateFocusPoint(point, lock: lockAF)
+        setSeparateExposurePoint(point, lock: lockAE)
+    }
+
+    public func setSeparateFocusPoint(_ point: CGPoint, lock: Bool = false) {
+        focusPoint = point
+        isAFLocked = lock
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice,
+                  device.isFocusPointOfInterestSupported else { return }
+            let devPt = AGMath.devicePointForViewPoint(
+                point,
+                rotationAngle: self.currentRotationAngle,
+                isMirrored: self.currentIsMirrored
+            )
+            do {
+                try device.lockForConfiguration()
+                device.focusPointOfInterest = devPt
+                device.focusMode = lock ? .locked : (device.isFocusModeSupported(.autoFocus) ? .autoFocus : .continuousAutoFocus)
+                device.unlockForConfiguration()
+            } catch {
+                AGLogger.camera.error("Focus POI error: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func setSeparateExposurePoint(_ point: CGPoint, lock: Bool = false) {
+        exposurePoint = point
+        isAELocked = lock
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice,
+                  device.isExposurePointOfInterestSupported else { return }
+            let devPt = AGMath.devicePointForViewPoint(
+                point,
+                rotationAngle: self.currentRotationAngle,
+                isMirrored: self.currentIsMirrored
+            )
+            do {
+                try device.lockForConfiguration()
+                device.exposurePointOfInterest = devPt
+                device.exposureMode = lock ? .locked : (device.isExposureModeSupported(.continuousAutoExposure) ? .continuousAutoExposure : .autoExpose)
+                device.unlockForConfiguration()
+            } catch {
+                AGLogger.camera.error("Exposure POI error: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func setWhiteBalance(preset: AGWhiteBalancePreset, kelvin: Double? = nil, tint: Double? = nil) {
+        whiteBalancePreset = preset
+        let k = kelvin ?? preset.kelvin
+        let t = tint ?? currentWhiteBalanceTint
+        currentWhiteBalanceKelvin = k
+        currentWhiteBalanceTint = t
+
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                if preset == .auto {
+                    if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                        device.whiteBalanceMode = .continuousAutoWhiteBalance
+                    }
+                } else if device.isWhiteBalanceModeSupported(.locked) {
+                    let tempAndTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(
+                        temperature: Float(AGMath.clamp(k, min: 2000, max: 10000)),
+                        tint: Float(AGMath.clamp(t, min: -150, max: 150))
+                    )
+                    let rawGains = device.deviceWhiteBalanceGains(for: tempAndTint)
+                    let maxGain = device.maxWhiteBalanceGain
+                    let clampedGains = AVCaptureDevice.WhiteBalanceGains(
+                        redGain: AGMath.clamp(rawGains.redGain, min: 1.0, max: maxGain),
+                        greenGain: AGMath.clamp(rawGains.greenGain, min: 1.0, max: maxGain),
+                        blueGain: AGMath.clamp(rawGains.blueGain, min: 1.0, max: maxGain)
+                    )
+                    device.setWhiteBalanceModeLocked(with: clampedGains)
+                }
+                device.unlockForConfiguration()
+            } catch {
+                AGLogger.camera.error("WB config error: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Samples neutral grey-card white balance from current frame center region via device grey-world lock.
+    public func calibrateGreyCardWhiteBalance() {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice,
+                  device.isWhiteBalanceModeSupported(.locked) else { return }
+            let gains = device.grayWorldDeviceWhiteBalanceGains
+            let maxGain = device.maxWhiteBalanceGain
+            let clamped = AVCaptureDevice.WhiteBalanceGains(
+                redGain: AGMath.clamp(gains.redGain, min: 1.0, max: maxGain),
+                greenGain: AGMath.clamp(gains.greenGain, min: 1.0, max: maxGain),
+                blueGain: AGMath.clamp(gains.blueGain, min: 1.0, max: maxGain)
+            )
+            let tt = device.temperatureAndTintValues(for: clamped)
+            do {
+                try device.lockForConfiguration()
+                device.setWhiteBalanceModeLocked(with: clamped)
+                device.unlockForConfiguration()
+                Task { @MainActor [weak self] in
+                    self?.whiteBalancePreset = .manual
+                    self?.currentWhiteBalanceKelvin = Double(tt.temperature)
+                    self?.currentWhiteBalanceTint = Double(tt.tint)
+                    AGHaptics.success()
+                }
+            } catch {
+                AGLogger.camera.error("Grey-card WB error: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func setFlashMode(_ mode: AGFlashMode) {
+        flashMode = mode
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice, device.hasTorch else { return }
+            do {
+                try device.lockForConfiguration()
+                device.torchMode = (mode == .torch && device.isTorchModeSupported(.on)) ? .on : .off
+                device.unlockForConfiguration()
+            } catch {
+                AGLogger.camera.error("Torch error: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func applyVideoColorProfile(_ profile: AGVideoColorProfile, resolution: AGVideoResolution, fps: Int) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            let prefer10Bit = (profile != .sdr)
+            self.session.beginConfiguration()
+            defer { self.session.commitConfiguration() }
+
+            var bestFormat: AVCaptureDevice.Format?
+            for fmt in device.formats {
+                let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+                guard Int(dims.width) >= resolution.width && Int(dims.height) >= resolution.height else { continue }
+                let maxFPS = fmt.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 0
+                guard maxFPS >= Double(fps) else { continue }
+
+                if profile == .appleLog2 {
+                    if #available(iOS 26.0, *), fmt.supportedColorSpaces.contains(.appleLog2) {
+                        bestFormat = fmt
+                        break
+                    }
+                } else if profile == .appleLog, fmt.supportedColorSpaces.contains(.appleLog) {
+                    bestFormat = fmt
+                    break
+                } else if profile == .hdrHLG, fmt.supportedColorSpaces.contains(.HLG_BT2020) {
+                    bestFormat = fmt
+                    break
+                } else if profile == .sdr {
+                    let subType = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
+                    if subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
+                        bestFormat = fmt
+                        break
+                    }
+                }
+            }
+
+            if let fmt = bestFormat {
+                do {
+                    try device.lockForConfiguration()
+                    device.activeFormat = fmt
+                    let targetDuration = CMTime(value: 1, timescale: CMTimeScale(max(24, fps)))
+                    device.activeVideoMinFrameDuration = targetDuration
+                    device.activeVideoMaxFrameDuration = targetDuration
+
+                    if profile == .appleLog2 {
+                        if #available(iOS 26.0, *), fmt.supportedColorSpaces.contains(.appleLog2) {
+                            device.activeColorSpace = .appleLog2
+                        }
+                    } else if profile == .appleLog, fmt.supportedColorSpaces.contains(.appleLog) {
+                        device.activeColorSpace = .appleLog
+                    } else if profile == .hdrHLG, fmt.supportedColorSpaces.contains(.HLG_BT2020) {
+                        device.activeColorSpace = .HLG_BT2020
+                    } else {
+                        device.activeColorSpace = .sRGB
+                    }
+                    device.unlockForConfiguration()
+                } catch {
+                    AGLogger.video.error("Failed applying video format: \(error.localizedDescription)")
+                }
+            }
+            self.applyPreferredPixelFormat(prefer10Bit: prefer10Bit)
+        }
+    }
+
+    public func currentDeviceSnapshot() -> AVCaptureDevice? {
+        currentDevice
+    }
+}
+
+// MARK: - Sample Buffer & Depth Delegates
+
+extension AGCameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate {
+    nonisolated public func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if output === audioDataOutput {
+            Task { @MainActor [weak self] in self?.onAudioSample?(sampleBuffer) }
+            return
+        }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+
+        frameCounter += 1
+        let now = CFAbsoluteTimeGetCurrent()
+        let elapsed = now - fpsWindowStart
+        if elapsed >= 0.5 {
+            let fps = Double(frameCounter) / elapsed
+            frameCounter = 0
+            fpsWindowStart = now
+            let hist = histogramAnalyzer.analyze(pixelBuffer: pixelBuffer, step: 10)
+            Task { @MainActor [weak self] in
+                self?.previewFPS = fps
+                self?.liveHistogram = hist
+            }
+        }
+
+        onVideoFrame?(pixelBuffer, pts)
+    }
+
+    nonisolated public func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        Task { @MainActor [weak self] in
+            self?.droppedFrames += 1
+        }
+    }
+
+    nonisolated public func depthDataOutput(_ output: AVCaptureDepthDataOutput, didOutput depthData: AVDepthData, timestamp: CMTime, connection: AVCaptureConnection) {
+        onDepthFrame?(depthData, timestamp)
+    }
+}
