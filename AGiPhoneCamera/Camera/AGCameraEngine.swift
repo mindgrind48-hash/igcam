@@ -21,6 +21,8 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     @Published public private(set) var frontSupportsDynamicAspectRatio: Bool = false
     @Published public private(set) var frontSupportsSmartFraming: Bool = false
     @Published public private(set) var activeDynamicAspectRatioLabel: String = "Default"
+    @Published public private(set) var activePreviewImageSize: CGSize = CGSize(width: 3, height: 4)
+    @Published public private(set) var activeVideoDimensions: CGSize = CGSize(width: 1920, height: 1080)
     @Published public private(set) var zoomFactor: CGFloat = 1.0
     @Published public private(set) var minZoomFactor: CGFloat = 1.0
     @Published public private(set) var maxZoomFactor: CGFloat = 10.0
@@ -160,7 +162,18 @@ public final class AGCameraEngine: NSObject, ObservableObject {
                 self.session.startRunning()
             }
             let running = self.session.isRunning
-            let report = AGCapabilityManager.shared.probeCapabilities(photoOutput: self.photoOutput)
+            let supportsCtrl: Bool
+            if #available(iOS 18.0, *) {
+                supportsCtrl = self.session.supportsControls
+            } else {
+                supportsCtrl = false
+            }
+            let activeID = self.currentDevice?.uniqueID
+            let report = AGCapabilityManager.shared.probeCapabilities(
+                photoOutput: self.photoOutput,
+                activeDeviceUniqueID: activeID,
+                sessionSupportsControls: supportsCtrl
+            )
             Task { @MainActor [weak self] in
                 self?.isRunning = running
                 self?.capabilityReport = report
@@ -219,9 +232,12 @@ public final class AGCameraEngine: NSObject, ObservableObject {
 
     private func configureSessionLocked(position: AVCaptureDevice.Position, lensID: String?) {
         session.beginConfiguration()
+        var setupSucceeded = false
         defer {
             session.commitConfiguration()
-            isConfigured = true
+            // Bug #5 fix: ONLY mark configured when essential camera discovery + input + outputs succeeded!
+            // If setup failed, leave `isConfigured = false` so subsequent retries can recover cleanly.
+            isConfigured = setupSucceeded
         }
 
         session.sessionPreset = .photo
@@ -266,6 +282,8 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
             photoOutput.isLivePhotoCaptureEnabled = photoOutput.isLivePhotoCaptureSupported
             photoOutput.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliverySupported
+            photoOutput.isPortraitEffectsMatteDeliveryEnabled = photoOutput.isPortraitEffectsMatteDeliverySupported
+            photoOutput.isAutoDeferredPhotoDeliveryEnabled = photoOutput.isAutoDeferredPhotoDeliverySupported
             photoOutput.isResponsiveCaptureEnabled = photoOutput.isResponsiveCaptureSupported
             photoOutput.isFastCapturePrioritizationEnabled = photoOutput.isFastCapturePrioritizationSupported
             let mattes = photoOutput.availableSemanticSegmentationMatteTypes
@@ -275,6 +293,12 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         } else {
             photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
             photoOutput.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliverySupported
+            photoOutput.isPortraitEffectsMatteDeliveryEnabled = photoOutput.isPortraitEffectsMatteDeliverySupported
+            photoOutput.isAutoDeferredPhotoDeliveryEnabled = photoOutput.isAutoDeferredPhotoDeliverySupported
+            let mattes = photoOutput.availableSemanticSegmentationMatteTypes
+            if !mattes.isEmpty {
+                photoOutput.enabledSemanticSegmentationMatteTypes = mattes
+            }
         }
 
         if !session.outputs.contains(videoDataOutput), session.canAddOutput(videoDataOutput) {
@@ -325,6 +349,9 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         if maxDim.width > 0 {
             photoOutput.maxPhotoDimensions = maxDim
         }
+
+        // Essential camera input + photo & video outputs must all be attached to mark configured!
+        setupSucceeded = (activeInput != nil && session.outputs.contains(photoOutput) && session.outputs.contains(videoDataOutput))
 
         observeDeviceTelemetry(device)
         publishDeviceMetadata(device)
@@ -474,12 +501,21 @@ public final class AGCameraEngine: NSObject, ObservableObject {
                 default: desired = .ratio3x4
                 }
                 let chosen = supported.contains(desired) ? desired : (supported.first ?? desired)
+                let resolvedLabel: String
+                switch chosen {
+                case .ratio1x1: resolvedLabel = "1:1"
+                case .ratio3x4: resolvedLabel = "3:4"
+                case .ratio4x3: resolvedLabel = "4:3"
+                case .ratio9x16: resolvedLabel = "9:16"
+                case .ratio16x9: resolvedLabel = "16:9"
+                default: resolvedLabel = aspect.rawValue
+                }
                 do {
                     try device.lockForConfiguration()
                     device.setDynamicAspectRatio(chosen, completionHandler: nil)
                     device.unlockForConfiguration()
                     Task { @MainActor [weak self] in
-                        self?.activeDynamicAspectRatioLabel = aspect.rawValue
+                        self?.activeDynamicAspectRatioLabel = resolvedLabel
                     }
                 } catch {
                     AGLogger.camera.error("Dynamic aspect ratio error: \(error.localizedDescription)")
@@ -606,6 +642,12 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         let pos = device.position
         let maxDim = AGCapabilityManager.maxPhotoDimensions(for: device)
         let mp = Int((Double(maxDim.width) * Double(maxDim.height) / 1_000_000.0).rounded())
+        let vDims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        let rawPreviewSize = CGSize(width: CGFloat(vDims.width), height: CGFloat(vDims.height))
+        let snapped = (Int((currentRotationAngle / 90.0).rounded()) * 90 % 360 + 360) % 360
+        let orientedSize = (snapped == 90 || snapped == 270)
+            ? CGSize(width: rawPreviewSize.height, height: rawPreviewSize.width)
+            : rawPreviewSize
         var dynSupported = false
         var smartSupported = false
         if #available(iOS 26.0, *) {
@@ -617,6 +659,8 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             guard let self else { return }
             self.activePosition = pos
             self.activePhysicalCameraName = name
+            self.activePreviewImageSize = orientedSize
+            self.activeVideoDimensions = rawPreviewSize
             self.minISO = minIso
             self.maxISO = maxIso
             self.minShutterSeconds = max(1.0 / 64000.0, minDur)
@@ -986,6 +1030,10 @@ public final class AGCameraEngine: NSObject, ObservableObject {
 
     public func currentDeviceSnapshot() -> AVCaptureDevice? {
         currentDevice
+    }
+
+    public func currentSupportedMaxPhotoDimensions() -> [CMVideoDimensions] {
+        currentDevice?.activeFormat.supportedMaxPhotoDimensions ?? []
     }
 }
 

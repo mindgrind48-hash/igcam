@@ -34,6 +34,26 @@ public struct CameraView: View {
                         // ZERO GPU SHADER OVERHEAD: Apple native hardware compositor (ice-cold, true 60fps!)
                         IGHardwarePreviewView(camera: camera, fitMode: settings.previewFitMode)
                             .ignoresSafeArea()
+                            .overlay {
+                                // Subtle aspect-ratio crop frame guide so hardware preview matches saved rear/front crop
+                                GeometryReader { pGeo in
+                                    let disp = AGMath.imageDisplayRect(
+                                        imageSize: camera.activePreviewImageSize,
+                                        containerSize: pGeo.size,
+                                        fitMode: settings.previewFitMode
+                                    )
+                                    let target = AGMath.aspectCropRect(for: disp.size, aspectRatio: settings.aspectRatio.ratio)
+                                        .offsetBy(dx: disp.origin.x, dy: disp.origin.y)
+                                    if abs(target.width - disp.width) > 2 || abs(target.height - disp.height) > 2 {
+                                        Path { path in
+                                            path.addRect(CGRect(origin: .zero, size: pGeo.size))
+                                            path.addRect(target)
+                                        }
+                                        .fill(Color.black.opacity(0.42), style: FillStyle(eoFill: true))
+                                        .allowsHitTesting(false)
+                                    }
+                                }
+                            }
                     }
 
                     if !camera.isAuthorized, let msg = camera.authorizationMessage {
@@ -62,24 +82,49 @@ public struct CameraView: View {
                         )
                     }
 
-                    // Independent AF & AE Reticles
+                    // Independent AF & AE Reticles positioned accurately inside the Fit/Fill image display rect!
+                    let activeImgSize = camera.activePreviewImageSize
                     if let fp = camera.focusPoint, showReticles {
+                        let screenFP = AGMath.viewPoint(
+                            fromNormalizedImagePoint: fp,
+                            imageSize: activeImgSize,
+                            containerSize: geo.size,
+                            fitMode: settings.previewFitMode
+                        )
                         AGReticleView(isExposure: false, isLocked: camera.isAFLocked)
-                            .position(x: fp.x * geo.size.width, y: fp.y * geo.size.height)
+                            .position(screenFP)
                             .gesture(
                                 DragGesture().onChanged { val in
-                                    let p = CGPoint(x: val.location.x / geo.size.width, y: val.location.y / geo.size.height)
-                                    camera.setSeparateFocusPoint(p, lock: true)
+                                    if let p = AGMath.normalizedImagePoint(
+                                        fromViewTap: val.location,
+                                        imageSize: activeImgSize,
+                                        containerSize: geo.size,
+                                        fitMode: settings.previewFitMode
+                                    ) {
+                                        camera.setSeparateFocusPoint(p, lock: true)
+                                    }
                                 }
                             )
                     }
                     if let ep = camera.exposurePoint, ep != camera.focusPoint, showReticles {
+                        let screenEP = AGMath.viewPoint(
+                            fromNormalizedImagePoint: ep,
+                            imageSize: activeImgSize,
+                            containerSize: geo.size,
+                            fitMode: settings.previewFitMode
+                        )
                         AGReticleView(isExposure: true, isLocked: camera.isAELocked)
-                            .position(x: ep.x * geo.size.width, y: ep.y * geo.size.height)
+                            .position(screenEP)
                             .gesture(
                                 DragGesture().onChanged { val in
-                                    let p = CGPoint(x: val.location.x / geo.size.width, y: val.location.y / geo.size.height)
-                                    camera.setSeparateExposurePoint(p, lock: true)
+                                    if let p = AGMath.normalizedImagePoint(
+                                        fromViewTap: val.location,
+                                        imageSize: activeImgSize,
+                                        containerSize: geo.size,
+                                        fitMode: settings.previewFitMode
+                                    ) {
+                                        camera.setSeparateExposurePoint(p, lock: true)
+                                    }
                                 }
                             )
                     }
@@ -105,10 +150,14 @@ public struct CameraView: View {
                 .contentShape(Rectangle())
                 .gesture(
                     SpatialTapGesture().onEnded { tap in
-                        let norm = CGPoint(
-                            x: AGMath.clamp(Double(tap.location.x / geo.size.width), min: 0.05, max: 0.95),
-                            y: AGMath.clamp(Double(tap.location.y / geo.size.height), min: 0.05, max: 0.95)
-                        )
+                        // Bug #6 fix: map tap coordinates inside the actual Fit/Fill image rectangle
+                        // (ignores letterbox taps on the square front sensor inside a tall screen!).
+                        guard let norm = AGMath.normalizedImagePoint(
+                            fromViewTap: tap.location,
+                            imageSize: camera.activePreviewImageSize,
+                            containerSize: geo.size,
+                            fitMode: settings.previewFitMode
+                        ) else { return }
                         appState.currentLoupeCenter = norm
                         if appState.selectedMode == .portrait {
                             settings.renderConfig.portrait.focusPointX = norm.x
@@ -412,6 +461,9 @@ public struct CameraView: View {
                         let isSelected = camera.activeLens?.id == lens.id || (camera.activeLens == nil && lens.displayName == "1×")
                         Button {
                             camera.selectLens(lens)
+                            if appState.selectedMode == .video {
+                                camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: settings.videoFPS)
+                            }
                         } label: {
                             Text(lens.displayName)
                                 .font(AGTheme.readoutFont(size: 12, weight: .bold))
@@ -496,6 +548,9 @@ public struct CameraView: View {
 
                 Button {
                     camera.toggleFrontRearCamera()
+                    if appState.selectedMode == .video {
+                        camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: settings.videoFPS)
+                    }
                 } label: {
                     Image(systemName: "arrow.triangle.2.circlepath.camera")
                         .font(.system(size: 20, weight: .semibold))

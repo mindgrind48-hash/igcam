@@ -155,7 +155,7 @@ public struct AGSettingsView: View {
                 }
 
                 Section("About igcam") {
-                    LabeledContent("Version", value: "1.1.0 (Build 2)")
+                    LabeledContent("Version", value: "1.2.0 (Build 3)")
                     LabeledContent("Bundle ID", value: "com.mindgrind.igcam")
                     LabeledContent("Privacy", value: "100% On-Device Processing")
                     LabeledContent("StylePortCore License", value: "MITNC-1.0 (Shalielie)")

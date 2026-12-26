@@ -57,7 +57,11 @@ public final class AGCapabilityManager: @unchecked Sendable {
 
     private init() {}
 
-    public func probeCapabilities(photoOutput: AVCapturePhotoOutput? = nil) -> AGDeviceCapabilityReport {
+    public func probeCapabilities(
+        photoOutput: AVCapturePhotoOutput? = nil,
+        activeDeviceUniqueID: String? = nil,
+        sessionSupportsControls: Bool = false
+    ) -> AGDeviceCapabilityReport {
         var lenses: [AGLensDescriptor] = []
         let rearTypes: [AVCaptureDevice.DeviceType] = [
             .builtInUltraWideCamera,
@@ -85,12 +89,13 @@ public final class AGCapabilityManager: @unchecked Sendable {
             let mp = Int((Double(maxDim.width) * Double(maxDim.height) / 1_000_000.0).rounded())
             if mp >= 40 { any48MP = true }
 
+            // Query RAW accurately per physical device — only reuse `photoOutput` for its actual active lens!
             let rawCheck: (bayer: Bool, proRAW: Bool)
-            if let po = photoOutput {
+            if let po = photoOutput, activeDeviceUniqueID == device.uniqueID {
                 let bayer = !po.availableRawPhotoPixelFormatTypes.filter { !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }.isEmpty
                 rawCheck = (bayer, po.isAppleProRAWSupported)
             } else {
-                rawCheck = (false, false)
+                rawCheck = Self.deviceSupportsRAW(device)
             }
             if rawCheck.bayer { anyBayer = true }
             if rawCheck.proRAW { anyProRAW = true }
@@ -186,11 +191,11 @@ public final class AGCapabilityManager: @unchecked Sendable {
             let maxDim = Self.maxPhotoDimensions(for: front)
             let mp = Int((Double(maxDim.width) * Double(maxDim.height) / 1_000_000.0).rounded())
             let rawCheck: (bayer: Bool, proRAW: Bool)
-            if let po = photoOutput {
+            if let po = photoOutput, activeDeviceUniqueID == front.uniqueID {
                 let bayer = !po.availableRawPhotoPixelFormatTypes.filter { !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }.isEmpty
                 rawCheck = (bayer, po.isAppleProRAWSupported)
             } else {
-                rawCheck = (false, false)
+                rawCheck = Self.deviceSupportsRAW(front)
             }
             lenses.append(
                 AGLensDescriptor(
@@ -250,7 +255,7 @@ public final class AGCapabilityManager: @unchecked Sendable {
             supportsLivePhotos: livePhotosSupported,
             supportsDepthDelivery: depthSupported,
             availableSemanticMatteTypes: matteTypes,
-            supportsCameraControl: true, // Verified per AVCaptureSession.supportsControls at runtime
+            supportsCameraControl: sessionSupportsControls,
             supportsAppleLog: anyLog,
             supportsAppleLog2: anyLog2,
             supportsProRes: anyProRes,
@@ -269,6 +274,29 @@ public final class AGCapabilityManager: @unchecked Sendable {
             }
         }
         return best
+    }
+
+    /// Selects the closest supported `CMVideoDimensions` matching a user's `12MP / 24MP / 48MP` preference.
+    /// Never returns dimensions larger than `outputCeiling` (avoids `AVCapturePhotoOutput` exceptions).
+    public static func bestPhotoDimensions(
+        from supported: [CMVideoDimensions],
+        preference: AGResolutionPreference,
+        outputCeiling: CMVideoDimensions? = nil
+    ) -> CMVideoDimensions? {
+        let valid = supported.filter { dim in
+            guard dim.width > 0 && dim.height > 0 else { return false }
+            if let ceil = outputCeiling, ceil.width > 0 && ceil.height > 0 {
+                return Int64(dim.width) * Int64(dim.height) <= Int64(ceil.width) * Int64(ceil.height)
+            }
+            return true
+        }
+        guard !valid.isEmpty else { return nil }
+        let targetPixels = Double(preference.targetMegapixels) * 1_000_000.0
+        return valid.min { a, b in
+            let da = abs(Double(Int64(a.width) * Int64(a.height)) - targetPixels)
+            let db = abs(Double(Int64(b.width) * Int64(b.height)) - targetPixels)
+            return da < db
+        }
     }
 
     private static func rearLensMetadata(for device: AVCaptureDevice) -> (String, Double, String) {

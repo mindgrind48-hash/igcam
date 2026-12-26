@@ -1,7 +1,23 @@
 import Foundation
 import AVFoundation
 import CoreMedia
+import CoreImage
+import CoreVideo
 import Combine
+
+public enum IGVideoError: LocalizedError {
+    case cannotAddVideoInput
+    case cannotAddAudioInput
+    case failedToStartWriter(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .cannotAddVideoInput: return "Unable to add video encoder input to AVAssetWriter."
+        case .cannotAddAudioInput: return "Unable to add audio encoder input to AVAssetWriter."
+        case .failedToStartWriter(let msg): return "Failed to start video recording: \(msg)"
+        }
+    }
+}
 
 @MainActor
 public final class AGVideoEngine: ObservableObject {
@@ -14,10 +30,15 @@ public final class AGVideoEngine: ObservableObject {
     private var videoInput: AVAssetWriterInput?
     private var audioInput: AVAssetWriterInput?
     private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
+    private var targetWidth: Int = 1920
+    private var targetHeight: Int = 1080
+    private var targetPixelFormat: OSType = kCVPixelFormatType_32BGRA
     private var startPTS: CMTime?
-    private let writerQueue = DispatchQueue(label: "com.mindgrind.agiphonecamera.videowriter", qos: .userInitiated)
+    private let writerQueue = DispatchQueue(label: "com.mindgrind.igcam.videowriter", qos: .userInitiated)
+    private let ciContext = CIContext(options: [.cacheIntermediates: false])
     private var durationTimer: Timer?
     private var recordingStartDate: Date?
+    nonisolated(unsafe) private var acceptingFrames = false
 
     public init() {}
 
@@ -37,7 +58,7 @@ public final class AGVideoEngine: ObservableObject {
             targetDir = FileManager.default.temporaryDirectory
         }
         let extName = (codec == .proRes422 || codec == .proRes422HQ) ? "mov" : "mp4"
-        let outURL = targetDir.appendingPathComponent("AG_VIDEO_\(Int(Date().timeIntervalSince1970)).\(extName)")
+        let outURL = targetDir.appendingPathComponent("IGCAM_VIDEO_\(Int(Date().timeIntervalSince1970)).\(extName)")
         try? FileManager.default.removeItem(at: outURL)
 
         let fileType: AVFileType = (extName == "mov") ? .mov : .mp4
@@ -51,16 +72,22 @@ public final class AGVideoEngine: ObservableObject {
         case .proRes422HQ: avCodec = .proRes422HQ
         }
 
+        // Portrait-oriented dimensions match rotated sensor buffers cleanly (avoid unintended sideways resize)
+        let w = resolution.width
+        let h = resolution.height
+        self.targetWidth = w
+        self.targetHeight = h
+        self.targetPixelFormat = kCVPixelFormatType_32BGRA
+
         var videoSettings: [String: Any] = [
             AVVideoCodecKey: avCodec,
-            AVVideoWidthKey: resolution.width,
-            AVVideoHeightKey: resolution.height
+            AVVideoWidthKey: w,
+            AVVideoHeightKey: h
         ]
 
         if codec == .hevc || codec == .h264 {
-            // Generous high-bitrate encoding tuned for iPhone 17 Pro Max 4K fidelity
             let bitsPerPixel = resolution == .k4 ? (fps >= 60 ? 0.14 : 0.11) : 0.12
-            let bitrate = Int(Double(resolution.width * resolution.height * max(24, fps)) * bitsPerPixel)
+            let bitrate = Int(Double(w * h * max(24, fps)) * bitsPerPixel)
             videoSettings[AVVideoCompressionPropertiesKey] = [
                 AVVideoAverageBitRateKey: bitrate,
                 AVVideoExpectedSourceFrameRateKey: fps,
@@ -78,7 +105,10 @@ public final class AGVideoEngine: ObservableObject {
 
         let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         vInput.expectsMediaDataInRealTime = true
-        if writer.canAdd(vInput) { writer.add(vInput) }
+        guard writer.canAdd(vInput) else {
+            throw IGVideoError.cannotAddVideoInput
+        }
+        writer.add(vInput)
 
         let aSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
@@ -88,16 +118,25 @@ public final class AGVideoEngine: ObservableObject {
         ]
         let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: aSettings)
         aInput.expectsMediaDataInRealTime = true
-        if writer.canAdd(aInput) { writer.add(aInput) }
+        guard writer.canAdd(aInput) else {
+            throw IGVideoError.cannotAddAudioInput
+        }
+        writer.add(aInput)
 
         let pxAdaptor = AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: vInput,
             sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: resolution.width,
-                kCVPixelBufferHeightKey as String: resolution.height
+                kCVPixelBufferPixelFormatTypeKey as String: targetPixelFormat,
+                kCVPixelBufferWidthKey as String: w,
+                kCVPixelBufferHeightKey as String: h
             ]
         )
+
+        guard writer.startWriting() else {
+            let msg = writer.error?.localizedDescription ?? "Unknown AVAssetWriter error"
+            lastError = msg
+            throw IGVideoError.failedToStartWriter(msg)
+        }
 
         self.assetWriter = writer
         self.videoInput = vInput
@@ -107,8 +146,7 @@ public final class AGVideoEngine: ObservableObject {
         self.recordedDurationSeconds = 0.0
         self.lastError = nil
         self.recordingStartDate = Date()
-
-        writer.startWriting()
+        self.acceptingFrames = true
         isRecording = true
         AGHaptics.detent()
 
@@ -120,34 +158,70 @@ public final class AGVideoEngine: ObservableObject {
         }
     }
 
+    /// Converts & scales incoming camera `CVPixelBuffer` (YUV 420f / x420 / arbitrary size)
+    /// into the exact pixel format & dimensions expected by the `AVAssetWriterInputPixelBufferAdaptor`.
     public func appendVideoFrame(_ pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
-        guard isRecording else { return }
+        guard acceptingFrames else { return }
         writerQueue.async { [weak self] in
-            guard let self, let writer = self.assetWriter, let vIn = self.videoInput, let adaptor = self.adaptor else { return }
-            if writer.status == .writing {
-                if self.startPTS == nil {
-                    self.startPTS = presentationTime
-                    writer.startSession(atSourceTime: presentationTime)
-                }
-                if vIn.isReadyForMoreMediaData {
-                    adaptor.append(pixelBuffer, withPresentationTime: presentationTime)
-                }
+            guard let self,
+                  self.acceptingFrames,
+                  let writer = self.assetWriter,
+                  let vIn = self.videoInput,
+                  let adaptor = self.adaptor,
+                  writer.status == .writing else { return }
+
+            if self.startPTS == nil {
+                self.startPTS = presentationTime
+                writer.startSession(atSourceTime: presentationTime)
             }
+            guard vIn.isReadyForMoreMediaData else { return }
+
+            let srcW = CVPixelBufferGetWidth(pixelBuffer)
+            let srcH = CVPixelBufferGetHeight(pixelBuffer)
+            let srcFmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
+
+            if srcW == self.targetWidth && srcH == self.targetHeight && srcFmt == self.targetPixelFormat {
+                adaptor.append(pixelBuffer, withPresentationTime: presentationTime)
+                return
+            }
+
+            // Resize / convert cleanly using adaptor's pooled buffer so zero format-mismatch failures happen!
+            guard let pool = adaptor.pixelBufferPool else { return }
+            var outBuf: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outBuf) == kCVReturnSuccess,
+                  let dest = outBuf else { return }
+
+            let srcCI = CIImage(cvPixelBuffer: pixelBuffer)
+            let scaleX = CGFloat(self.targetWidth) / max(srcCI.extent.width, 1)
+            let scaleY = CGFloat(self.targetHeight) / max(srcCI.extent.height, 1)
+            let scale = max(scaleX, scaleY)
+            let scaled = srcCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let ox = (scaled.extent.width - CGFloat(self.targetWidth)) * 0.5
+            let oy = (scaled.extent.height - CGFloat(self.targetHeight)) * 0.5
+            let cropped = scaled.cropped(to: CGRect(x: ox, y: oy, width: CGFloat(self.targetWidth), height: CGFloat(self.targetHeight)))
+                .transformed(by: CGAffineTransform(translationX: -ox, y: -oy))
+            self.ciContext.render(cropped, to: dest)
+            adaptor.append(dest, withPresentationTime: presentationTime)
         }
     }
 
     public func appendAudioSample(_ sampleBuffer: CMSampleBuffer) {
-        guard isRecording else { return }
+        guard acceptingFrames else { return }
         writerQueue.async { [weak self] in
-            guard let self, let writer = self.assetWriter, let aIn = self.audioInput, self.startPTS != nil else { return }
-            if writer.status == .writing && aIn.isReadyForMoreMediaData {
-                aIn.append(sampleBuffer)
-            }
+            guard let self,
+                  self.acceptingFrames,
+                  let writer = self.assetWriter,
+                  let aIn = self.audioInput,
+                  self.startPTS != nil,
+                  writer.status == .writing,
+                  aIn.isReadyForMoreMediaData else { return }
+            aIn.append(sampleBuffer)
         }
     }
 
     public func stopRecording() async -> URL? {
         guard isRecording else { return nil }
+        acceptingFrames = false
         isRecording = false
         durationTimer?.invalidate()
         durationTimer = nil
@@ -155,8 +229,31 @@ public final class AGVideoEngine: ObservableObject {
 
         guard let writer = assetWriter else { return nil }
         let outURL = writer.outputURL
-        videoInput?.markAsFinished()
-        audioInput?.markAsFinished()
+
+        // Bug #4 fix: drain all pending frame/audio appends on `writerQueue` BEFORE finishing!
+        let didStartSession = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            writerQueue.async { [weak self] in
+                guard let self else {
+                    cont.resume(returning: false)
+                    return
+                }
+                let started = (self.startPTS != nil)
+                self.videoInput?.markAsFinished()
+                self.audioInput?.markAsFinished()
+                cont.resume(returning: started)
+            }
+        }
+
+        if !didStartSession {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: outURL)
+            assetWriter = nil
+            videoInput = nil
+            audioInput = nil
+            adaptor = nil
+            lastError = "No frames were recorded."
+            return nil
+        }
 
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             writer.finishWriting { cont.resume() }
