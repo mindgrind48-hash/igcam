@@ -1,5 +1,6 @@
 import XCTest
 import CoreImage
+import CoreMedia
 @testable import igcam
 
 final class IGCamTests: XCTestCase {
@@ -170,5 +171,143 @@ final class IGCamTests: XCTestCase {
         XCTAssertFalse(s3.renderConfig.hasAnyActiveProcessing)
         XCTAssertFalse(s3.autoUnlockStyles3OnSave)
         XCTAssertFalse(s3.needsGPUViewfinder)
+    }
+
+    func testBestPhotoDimensionsSelectionMatches12_24_48MP() {
+        let supported = [
+            CMVideoDimensions(width: 4032, height: 3024), // ~12.2MP
+            CMVideoDimensions(width: 5712, height: 4284), // ~24.5MP
+            CMVideoDimensions(width: 8064, height: 6048)  // ~48.8MP
+        ]
+        XCTAssertEqual(AGCapabilityManager.bestPhotoDimensions(from: supported, preference: .standard12MP)?.width, 4032)
+        XCTAssertEqual(AGCapabilityManager.bestPhotoDimensions(from: supported, preference: .balanced24MP)?.width, 5712)
+        XCTAssertEqual(AGCapabilityManager.bestPhotoDimensions(from: supported, preference: .max48MP)?.width, 8064)
+        // Output ceiling clamp must never pick a dimension larger than output ceiling
+        let ceiling = CMVideoDimensions(width: 5712, height: 4284)
+        XCTAssertEqual(AGCapabilityManager.bestPhotoDimensions(from: supported, preference: .max48MP, outputCeiling: ceiling)?.width, 5712)
+    }
+
+    func testFitAndFillFocusCoordinateRoundTrip() {
+        // Square front sensor (1000x1000) fitted inside tall portrait screen (400x800)
+        let sqImg = CGSize(width: 1000, height: 1000)
+        let screen = CGSize(width: 400, height: 800)
+
+        let fitRect = AGMath.imageDisplayRect(imageSize: sqImg, containerSize: screen, fitMode: .fit)
+        XCTAssertEqual(fitRect.minY, 200, accuracy: 0.5)
+        XCTAssertEqual(fitRect.height, 400, accuracy: 0.5)
+
+        // Tap inside top letterbox bar in Fit mode must return nil
+        XCTAssertNil(AGMath.normalizedImagePoint(fromViewTap: CGPoint(x: 200, y: 50), imageSize: sqImg, containerSize: screen, fitMode: .fit))
+
+        // Tap inside displayed square image maps accurately and round-trips to same screen pixel
+        let tap = CGPoint(x: 100, y: 300) // 25% across, 25% down inside the fitted square
+        let norm = AGMath.normalizedImagePoint(fromViewTap: tap, imageSize: sqImg, containerSize: screen, fitMode: .fit)!
+        XCTAssertEqual(norm.x, 0.25, accuracy: 0.001)
+        XCTAssertEqual(norm.y, 0.25, accuracy: 0.001)
+        let back = AGMath.viewPoint(fromNormalizedImagePoint: norm, imageSize: sqImg, containerSize: screen, fitMode: .fit)
+        XCTAssertEqual(back.x, tap.x, accuracy: 0.5)
+        XCTAssertEqual(back.y, tap.y, accuracy: 0.5)
+    }
+
+    func testPortraitWithoutDepthOrPersonMaskDoesNotInventFakeCircleBlur() {
+        let engine = AGPortraitEngine()
+        let src = CIImage(color: CIColor(red: 0.3, green: 0.6, blue: 0.9)).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64))
+        var settings = AGPortraitSettings()
+        settings.isEnabled = true
+        settings.simulatedFStop = 1.4
+        let out = engine.apply(src, settings: settings, depthMap: nil, personMask: nil)
+        XCTAssertEqual(out.extent, src.extent)
+    }
+
+    @MainActor
+    func testAllPreferencesPersistWhenRememberIsEnabled() {
+        let suite = "igcam.prefs.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suite)!
+        defer { ud.removePersistentDomain(forName: suite) }
+
+        let s1 = AGSettingsStore(defaults: ud)
+        s1.persistSettingsAcrossLaunches = true
+        s1.captureFormat = .proRAW
+        s1.resolution = .max48MP
+        s1.aspectRatio = .oneOne
+        s1.previewFitMode = .fill
+        s1.videoResolution = .k4
+        s1.videoFPS = 60
+        s1.mirrorFrontCamera = false
+        s1.livePhotoEnabled = true
+        s1.save()
+
+        let s2 = AGSettingsStore(defaults: ud)
+        XCTAssertEqual(s2.captureFormat, .proRAW)
+        XCTAssertEqual(s2.resolution, .max48MP)
+        XCTAssertEqual(s2.aspectRatio, .oneOne)
+        XCTAssertEqual(s2.previewFitMode, .fill)
+        XCTAssertEqual(s2.videoResolution, .k4)
+        XCTAssertEqual(s2.videoFPS, 60)
+        XCTAssertFalse(s2.mirrorFrontCamera)
+        XCTAssertTrue(s2.livePhotoEnabled)
+    }
+
+    func testConsolidatedModesRemoveDuplicateNightAndPro() {
+        let names = AGCameraMode.allCases.map { $0.rawValue }
+        XCTAssertTrue(names.contains("Night Sight"))
+        XCTAssertFalse(names.contains("Night"))
+        XCTAssertFalse(names.contains("Pro"))
+    }
+
+    func testVideoWriterPreserves10BitForHDRAndLog() {
+        XCTAssertEqual(AGVideoEngine.preferredWriterPixelFormat(for: .sdr), kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        XCTAssertEqual(AGVideoEngine.preferredWriterPixelFormat(for: .hdrHLG), kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        XCTAssertEqual(AGVideoEngine.preferredWriterPixelFormat(for: .appleLog), kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        XCTAssertEqual(AGVideoEngine.preferredWriterPixelFormat(for: .appleLog2), kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+    }
+
+    func testVideoWriterRespectsPortraitAndLandscapeDimensions() {
+        let land = AGVideoEngine.resolvedDimensions(for: .k4, portrait: false)
+        XCTAssertEqual(land.width, 3840)
+        XCTAssertEqual(land.height, 2160)
+
+        let port = AGVideoEngine.resolvedDimensions(for: .k4, portrait: true)
+        XCTAssertEqual(port.width, 2160)
+        XCTAssertEqual(port.height, 3840)
+    }
+
+    func testSquareSensorVideoOrientationUsesDeviceOrientation() {
+        let square = CGSize(width: 1920, height: 1920)
+        XCTAssertTrue(AGVideoEngine.isPortraitOrientation(imageSize: square, deviceOrientation: .portrait))
+        XCTAssertTrue(AGVideoEngine.isPortraitOrientation(imageSize: square, deviceOrientation: .faceUp))
+        XCTAssertFalse(AGVideoEngine.isPortraitOrientation(imageSize: square, deviceOrientation: .landscapeLeft))
+        XCTAssertFalse(AGVideoEngine.isPortraitOrientation(imageSize: square, deviceOrientation: .landscapeRight))
+
+        // Non-square rear sensor still trusts actual rotated frame aspect
+        XCTAssertTrue(AGVideoEngine.isPortraitOrientation(imageSize: CGSize(width: 1080, height: 1920), deviceOrientation: .landscapeLeft))
+        XCTAssertFalse(AGVideoEngine.isPortraitOrientation(imageSize: CGSize(width: 1920, height: 1080), deviceOrientation: .portrait))
+    }
+
+    func testAppleLogColorHandlingBypassesRec709Conversion() {
+        XCTAssertFalse(AGVideoEngine.shouldBypassColorConversion(for: .sdr))
+        XCTAssertFalse(AGVideoEngine.shouldBypassColorConversion(for: .hdrHLG))
+        XCTAssertTrue(AGVideoEngine.shouldBypassColorConversion(for: .appleLog))
+        XCTAssertTrue(AGVideoEngine.shouldBypassColorConversion(for: .appleLog2))
+        XCTAssertNotNil(AGVideoEngine.preferredColorProperties(for: .hdrHLG))
+        XCTAssertNotNil(AGVideoEngine.preferredColorProperties(for: .appleLog))
+        XCTAssertNil(AGVideoEngine.preferredColorProperties(for: .appleLog2), "Apple Log 2 uses Apple Gamut from hardware attachments, not hardcoded BT.2020")
+    }
+
+    func testPortraitRequiresSoftwareRenderWhenCustomizingApertureOrLighting() {
+        var p = AGPortraitSettings()
+        p.isEnabled = true
+        XCTAssertFalse(AGPortraitEngine.requiresSoftwareRender(for: p), "Default portrait keeps native unbaked HEIC for Apple Photos depth slider")
+
+        p.simulatedFStop = 1.4
+        XCTAssertTrue(AGPortraitEngine.requiresSoftwareRender(for: p))
+
+        p.simulatedFStop = 2.8
+        p.lightPreset = .contour
+        XCTAssertTrue(AGPortraitEngine.requiresSoftwareRender(for: p))
+
+        p.lightPreset = .none
+        p.showDepthMap = true
+        XCTAssertTrue(AGPortraitEngine.requiresSoftwareRender(for: p))
     }
 }

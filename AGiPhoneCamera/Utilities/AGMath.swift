@@ -165,6 +165,67 @@ public enum AGMath {
         0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
+    /// Computes the exact rendered frame rectangle of an image inside a container view
+    /// under either `.fit` (letterboxed, no crop) or `.fill` (full-bleed, cropped).
+    public static func imageDisplayRect(
+        imageSize: CGSize,
+        containerSize: CGSize,
+        fitMode: IGPreviewFitMode
+    ) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0,
+              containerSize.width > 0, containerSize.height > 0 else {
+            return CGRect(origin: .zero, size: containerSize)
+        }
+        let scaleX = containerSize.width / imageSize.width
+        let scaleY = containerSize.height / imageSize.height
+        let scale = (fitMode == .fit) ? min(scaleX, scaleY) : max(scaleX, scaleY)
+        let w = imageSize.width * scale
+        let h = imageSize.height * scale
+        return CGRect(
+            x: (containerSize.width - w) * 0.5,
+            y: (containerSize.height - h) * 0.5,
+            width: w,
+            height: h
+        )
+    }
+
+    /// Converts a UI tap point inside `containerSize` into normalized image coordinates (`0...1`),
+    /// accounting accurately for `.fit` letterboxing and `.fill` cropping!
+    /// Returns `nil` when a tap lands inside black letterbox bars in `.fit` mode.
+    public static func normalizedImagePoint(
+        fromViewTap tap: CGPoint,
+        imageSize: CGSize,
+        containerSize: CGSize,
+        fitMode: IGPreviewFitMode
+    ) -> CGPoint? {
+        let rect = imageDisplayRect(imageSize: imageSize, containerSize: containerSize, fitMode: fitMode)
+        guard rect.width > 0, rect.height > 0 else { return nil }
+        let nx = (tap.x - rect.minX) / rect.width
+        let ny = (tap.y - rect.minY) / rect.height
+        if fitMode == .fit && (nx < 0.0 || nx > 1.0 || ny < 0.0 || ny > 1.0) {
+            return nil
+        }
+        return CGPoint(
+            x: clamp(Double(nx), min: 0.0, max: 1.0),
+            y: clamp(Double(ny), min: 0.0, max: 1.0)
+        )
+    }
+
+    /// Inverse of `normalizedImagePoint`: maps a normalized image coordinate (`0...1`)
+    /// back onto exact screen coordinates inside `containerSize` so focus reticles stay locked to the subject.
+    public static func viewPoint(
+        fromNormalizedImagePoint norm: CGPoint,
+        imageSize: CGSize,
+        containerSize: CGSize,
+        fitMode: IGPreviewFitMode
+    ) -> CGPoint {
+        let rect = imageDisplayRect(imageSize: imageSize, containerSize: containerSize, fitMode: fitMode)
+        return CGPoint(
+            x: rect.minX + clamp(norm.x, min: 0.0, max: 1.0) * rect.width,
+            y: rect.minY + clamp(norm.y, min: 0.0, max: 1.0) * rect.height
+        )
+    }
+
     /// Maps a normalized UI viewfinder coordinate (`x, y` in `0...1`, top-left origin)
     /// into `AVCaptureDevice` normalized sensor coordinate space based on the *actual*
     /// `videoRotationAngle` from `AVCaptureDevice.RotationCoordinator` and mirroring state.
