@@ -2,8 +2,9 @@ import SwiftUI
 import MetalKit
 import CoreImage
 
-/// High-frequency live Metal viewfinder wrapping `MTKView` and rendering `CIImage` via `AGMetalRenderer`
-/// with zero unnecessary CPU readbacks. Supports aspect-fill display cleanly.
+/// High-frequency live Metal viewfinder wrapping `MTKView` and rendering `CIImage` via `AGMetalRenderer`.
+/// Implements Focus Peaking, Zebra Stripes, and Highlight/Shadow Clipping overlays using our Metal
+/// `agFocusPeakingAndZebra` compute kernel (with graceful Core Image fallback on Simulator!).
 public struct AGMetalView: UIViewRepresentable {
     public let image: CIImage?
     public let renderer: AGMetalRenderer
@@ -11,6 +12,7 @@ public struct AGMetalView: UIViewRepresentable {
     public let fitMode: IGPreviewFitMode
     public let showZebra: Bool
     public let zebraThreshold: Double
+    public let showClipping: Bool
     public let showPeaking: Bool
 
     public init(
@@ -20,6 +22,7 @@ public struct AGMetalView: UIViewRepresentable {
         fitMode: IGPreviewFitMode = .fit,
         showZebra: Bool = false,
         zebraThreshold: Double = 0.92,
+        showClipping: Bool = false,
         showPeaking: Bool = false
     ) {
         self.image = image
@@ -28,6 +31,7 @@ public struct AGMetalView: UIViewRepresentable {
         self.fitMode = fitMode
         self.showZebra = showZebra
         self.zebraThreshold = zebraThreshold
+        self.showClipping = showClipping
         self.showPeaking = showPeaking
     }
 
@@ -54,6 +58,7 @@ public struct AGMetalView: UIViewRepresentable {
         context.coordinator.fitMode = fitMode
         context.coordinator.showZebra = showZebra
         context.coordinator.zebraThreshold = zebraThreshold
+        context.coordinator.showClipping = showClipping
         context.coordinator.showPeaking = showPeaking
         uiView.setNeedsDisplay()
     }
@@ -65,7 +70,10 @@ public struct AGMetalView: UIViewRepresentable {
         var fitMode: IGPreviewFitMode = .fit
         var showZebra = false
         var zebraThreshold: Double = 0.92
+        var showClipping = false
         var showPeaking = false
+        private var overlayOutTex: MTLTexture?
+        private var overlayPhase: Float = 0
 
         init(renderer: AGMetalRenderer) {
             self.renderer = renderer
@@ -81,29 +89,11 @@ public struct AGMetalView: UIViewRepresentable {
                 return
             }
 
-            // Optional lightweight Core Image preview overlays (fallback + simulator compatible)
-            if showPeaking, let edges = CIFilter(name: "CIEdges") {
-                edges.setValue(image, forKey: kCIInputImageKey)
-                edges.setValue(3.5, forKey: kCIInputIntensityKey)
-                if let eImg = edges.outputImage,
-                   let amber = CIFilter(name: "CIFalseColor"),
-                   let screen = CIFilter(name: "CIScreenBlendMode") {
-                    amber.setValue(eImg, forKey: kCIInputImageKey)
-                    amber.setValue(CIColor(red: 0, green: 0, blue: 0, alpha: 0), forKey: "inputColor0")
-                    amber.setValue(CIColor(red: 0.95, green: 0.70, blue: 0.30, alpha: 0.75), forKey: "inputColor1")
-                    if let tint = amber.outputImage {
-                        screen.setValue(tint, forKey: kCIInputImageKey)
-                        screen.setValue(image, forKey: kCIInputBackgroundImageKey)
-                        if let out = screen.outputImage { image = out }
-                    }
-                }
-            }
-
             let drawableSize = view.drawableSize
             var imgExtent = image.extent
             guard imgExtent.width > 0, imgExtent.height > 0 else { return }
 
-            // Bug #2 fix: apply selected aspect ratio crop directly inside live preview so it matches saved photo!
+            // Crop preview to selected aspect ratio so viewfinder matches final saved photo
             if let aspectRatio {
                 let crop = AGMath.aspectCropRect(for: imgExtent.size, aspectRatio: aspectRatio.ratio)
                     .offsetBy(dx: imgExtent.origin.x, dy: imgExtent.origin.y)
@@ -120,10 +110,60 @@ public struct AGMetalView: UIViewRepresentable {
             let oy = (scaled.extent.height - drawableSize.height) * 0.5
             let targetRect = CGRect(x: ox, y: oy, width: drawableSize.width, height: drawableSize.height)
 
-            // Clear letterbox background to obsidian when fitting
             let background = CIImage(color: CIColor(red: 0.035, green: 0.035, blue: 0.043, alpha: 1.0))
                 .cropped(to: targetRect)
             let composited = scaled.composited(over: background)
+
+            let needsOverlayKernel = (showPeaking || showZebra || showClipping)
+            if needsOverlayKernel {
+                renderer.ciContext.render(
+                    composited,
+                    to: drawable.texture,
+                    commandBuffer: commandBuffer,
+                    bounds: targetRect,
+                    colorSpace: renderer.colourSpace
+                )
+                commandBuffer.commit()
+                commandBuffer.waitUntilCompleted()
+
+                // Bug #5 fix: actually invoke our Metal `agFocusPeakingAndZebra` kernel for Peaking, Zebras & Clipping!
+                if let dev = renderer.device {
+                    let w = drawable.texture.width
+                    let h = drawable.texture.height
+                    if overlayOutTex == nil || overlayOutTex?.width != w || overlayOutTex?.height != h {
+                        let desc = MTLTextureDescriptor.texture2DDescriptor(
+                            pixelFormat: drawable.texture.pixelFormat,
+                            width: w,
+                            height: h,
+                            mipmapped: false
+                        )
+                        desc.usage = [.shaderRead, .shaderWrite, .renderTarget]
+                        overlayOutTex = dev.makeTexture(descriptor: desc)
+                    }
+                    if let tempTex = overlayOutTex,
+                       let blitCmd = queue.makeCommandBuffer(),
+                       let blit = blitCmd.makeBlitCommandEncoder() {
+                        blit.copy(from: drawable.texture, to: tempTex)
+                        blit.endEncoding()
+                        blitCmd.commit()
+                        blitCmd.waitUntilCompleted()
+
+                        var ov = AGOverlaySettings()
+                        ov.showFocusPeaking = showPeaking
+                        ov.showZebra = showZebra
+                        ov.zebraThreshold = zebraThreshold
+                        ov.showClippingWarnings = showClipping
+                        overlayPhase += 0.25
+                        renderer.applyOverlayKernels(input: tempTex, output: drawable.texture, settings: ov, phase: overlayPhase)
+                    }
+                }
+
+                if let presCmd = queue.makeCommandBuffer() {
+                    presCmd.present(drawable)
+                    presCmd.commit()
+                }
+                return
+            }
 
             renderer.ciContext.render(
                 composited,

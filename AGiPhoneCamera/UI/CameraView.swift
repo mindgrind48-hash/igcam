@@ -27,6 +27,7 @@ public struct CameraView: View {
                             fitMode: settings.previewFitMode,
                             showZebra: settings.overlays.showZebra,
                             zebraThreshold: settings.overlays.zebraThreshold,
+                            showClipping: settings.overlays.showClippingWarnings,
                             showPeaking: settings.overlays.showFocusPeaking
                         )
                         .ignoresSafeArea()

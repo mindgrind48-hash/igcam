@@ -185,11 +185,13 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Captures a genuine multi-frame exposure bracket for AG Smart HDR Fusion.
+    /// Captures a genuine multi-frame exposure bracket for IG Smart HDR Fusion, honoring requested 12/24/48MP resolution.
     public func captureExposureBracket(
         frameCount: Int,
         spreadEV: Double,
-        preferRAW: Bool
+        preferRAW: Bool,
+        resolution: AGResolutionPreference = .balanced24MP,
+        supportedDimensions: [CMVideoDimensions] = []
     ) async throws -> [AGCapturedFrameData] {
         let offsets = AGMath.bracketEVOffsets(count: frameCount, spreadEV: spreadEV)
         let maxBracket = photoOutput.maxBracketedCapturePhotoCount
@@ -208,6 +210,17 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
             processedFormat: processedFmt,
             bracketedSettings: bracketSettings
         )
+        // Bug #4 fix: apply requested 12/24/48MP resolution to exposure brackets too!
+        let ceiling = photoOutput.maxPhotoDimensions
+        if let targetDims = AGCapabilityManager.bestPhotoDimensions(
+            from: supportedDimensions,
+            preference: resolution,
+            outputCeiling: ceiling
+        ) {
+            settings.maxPhotoDimensions = targetDims
+        } else if ceiling.width > 0 && ceiling.height > 0 {
+            settings.maxPhotoDimensions = ceiling
+        }
         settings.isLensStabilizationEnabled = photoOutput.isLensStabilizationDuringBracketedCaptureSupported
 
         return try await withCheckedThrowingContinuation { continuation in

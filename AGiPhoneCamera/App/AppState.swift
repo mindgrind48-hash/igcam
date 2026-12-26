@@ -338,7 +338,9 @@ public final class AppState: ObservableObject {
                 let bracketFrames = try await captureEngine.captureExposureBracket(
                     frameCount: cap.exposureBracketCount,
                     spreadEV: config.hdrLevel.bracketSpreadEV,
-                    preferRAW: false
+                    preferRAW: false,
+                    resolution: cap.resolution,
+                    supportedDimensions: supportedDims
                 )
                 let midIdx = bracketFrames.count / 2
                 if !bracketFrames.isEmpty {
@@ -600,6 +602,8 @@ public final class AppState: ObservableObject {
             longExposureStart = Date()
             longExposureProgress = 0.0
             isLongExposureActive = true
+            // Bug #2 fix: immediately enable live frame delivery even in Stock Off mode!
+            syncSubsystemPowerStates()
             AGHaptics.detent()
             showToast("Stacking \(settings.longExposureMode.rawValue) (\(Int(settings.longExposureDurationSeconds))s)")
         }
@@ -620,6 +624,7 @@ public final class AppState: ObservableObject {
 
     private func finalizeLongExposure() {
         isLongExposureActive = false
+        syncSubsystemPowerStates()
         let frames = longExposureFrames
         longExposureFrames.removeAll()
         longExposureProgress = 0.0
@@ -659,6 +664,8 @@ public final class AppState: ObservableObject {
             astroProgress = 0.0
             astroStart = Date()
             isAstroCapturing = true
+            // Bug #2 fix: immediately enable live frame delivery even in Stock Off mode!
+            syncSubsystemPowerStates()
             AGHaptics.detent()
             showToast("Astrophotography stacking (\(Int(settings.astroMaxSeconds))s)")
         }
@@ -680,6 +687,7 @@ public final class AppState: ObservableObject {
 
     private func finalizeAstroCapture() {
         isAstroCapturing = false
+        syncSubsystemPowerStates()
         let frames = astroFrames
         astroFrames.removeAll()
         astroProgress = 0.0
@@ -753,6 +761,7 @@ public final class AppState: ObservableObject {
     public func togglePanoramaCapture() {
         if isPanoramaCapturing {
             isPanoramaCapturing = false
+            syncSubsystemPowerStates()
             let frames = panoramaFrames
             panoramaFrames.removeAll()
             panoramaFramesCount = 0
@@ -784,6 +793,8 @@ public final class AppState: ObservableObject {
         } else {
             panoramaFrames.removeAll()
             isPanoramaCapturing = true
+            // Bug #2 fix: immediately enable live frame delivery so previewCIImage populates in Stock Off mode!
+            syncSubsystemPowerStates()
             addPanoramaSampleFrame()
         }
     }
@@ -800,7 +811,10 @@ public final class AppState: ObservableObject {
     public func toggleVideoRecording() {
         if videoEngine.isRecording {
             Task {
-                if let url = await videoEngine.stopRecording() {
+                let url = await videoEngine.stopRecording()
+                // Bug #1 fix: turn off live frame pumping once recording ends (if no live effect is active)
+                syncSubsystemPowerStates()
+                if let url {
                     let ok = await library.saveVideoToPhotos(url: url)
                     showToast(ok ? "Video saved to Photos" : "Video saved locally: \(url.lastPathComponent)")
                 } else {
@@ -810,15 +824,20 @@ public final class AppState: ObservableObject {
         } else {
             do {
                 let extURL = settings.recordToExternalStorage ? settings.externalStoragePath.map { URL(fileURLWithPath: $0) } : nil
+                let isPortrait = camera.activePreviewImageSize.height > camera.activePreviewImageSize.width
                 try videoEngine.startRecording(
                     resolution: settings.videoResolution,
                     fps: settings.videoFPS,
                     codec: settings.videoCodec,
                     colorProfile: settings.videoColorProfile,
+                    portrait: isPortrait,
                     externalStorageDirectory: extURL
                 )
+                // Bug #1 fix: IMMEDIATELY enable camera frame callbacks when recording starts!
+                syncSubsystemPowerStates()
                 showToast("Recording \(settings.videoResolution.rawValue) \(settings.videoFPS)fps · \(settings.videoCodec.rawValue)")
             } catch {
+                syncSubsystemPowerStates()
                 showToast("Video error: \(error.localizedDescription)")
             }
         }

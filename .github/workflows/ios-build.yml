@@ -180,12 +180,13 @@ jobs:
 
           XCODE_VER=$(xcodebuild -version | tr '\n' ' ')
           SDK_VER=$(xcodebuild -showsdks | grep iphoneos | tail -n 1 | xargs)
+          APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist")
           SHA_SUM=$(awk '{print $1}' dist/igcam.ipa.sha256)
           IPA_SIZE=$(wc -c < dist/igcam.ipa | xargs)
           cat > dist/BUILD_INFO.txt <<EOF
           Application: igcam
           Bundle ID: com.mindgrind.igcam
-          Version: 1.0.0
+          Version: ${APP_VER}
           Build Number: ${GITHUB_RUN_NUMBER}
           Commit SHA: ${GITHUB_SHA}
           Branch/Ref: ${GITHUB_REF_NAME}

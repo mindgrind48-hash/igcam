@@ -254,4 +254,21 @@ final class IGCamTests: XCTestCase {
         XCTAssertFalse(names.contains("Night"))
         XCTAssertFalse(names.contains("Pro"))
     }
+
+    func testVideoWriterPreserves10BitForHDRAndLog() {
+        XCTAssertEqual(AGVideoEngine.preferredWriterPixelFormat(for: .sdr), kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        XCTAssertEqual(AGVideoEngine.preferredWriterPixelFormat(for: .hdrHLG), kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        XCTAssertEqual(AGVideoEngine.preferredWriterPixelFormat(for: .appleLog), kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        XCTAssertEqual(AGVideoEngine.preferredWriterPixelFormat(for: .appleLog2), kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+    }
+
+    func testVideoWriterRespectsPortraitAndLandscapeDimensions() {
+        let land = AGVideoEngine.resolvedDimensions(for: .k4, portrait: false)
+        XCTAssertEqual(land.width, 3840)
+        XCTAssertEqual(land.height, 2160)
+
+        let port = AGVideoEngine.resolvedDimensions(for: .k4, portrait: true)
+        XCTAssertEqual(port.width, 2160)
+        XCTAssertEqual(port.height, 3840)
+    }
 }

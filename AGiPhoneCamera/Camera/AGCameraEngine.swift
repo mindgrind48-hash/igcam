@@ -1025,6 +1025,7 @@ public final class AGCameraEngine: NSObject, ObservableObject {
                 }
             }
             self.applyPreferredPixelFormat(prefer10Bit: prefer10Bit)
+            self.publishDeviceMetadata(device)
         }
     }
 
