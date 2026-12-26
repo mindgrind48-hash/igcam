@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 public struct AGProDrawer: View {
     @EnvironmentObject private var appState: AppState
@@ -11,6 +12,7 @@ public struct AGProDrawer: View {
     @State private var focusSlider: Double = 0.5
     @State private var wbKelvin: Double = 5500
     @State private var wbTint: Double = 0
+    @State private var showFolderPicker = false
 
     public init() {}
 
@@ -303,10 +305,24 @@ public struct AGProDrawer: View {
                 HStack {
                     Picker("Res", selection: $settings.videoResolution) {
                         ForEach(AGVideoResolution.allCases) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.segmented)
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: settings.videoResolution) { _, res in
+                        camera.applyVideoColorProfile(settings.videoColorProfile, resolution: res, fps: settings.videoFPS, stabilizationEnabled: settings.videoStabilizationEnabled)
+                    }
                     Picker("FPS", selection: $settings.videoFPS) {
-                        ForEach([24, 30, 60, 120], id: \.self) { Text("\($0)").tag($0) }
-                    }.pickerStyle(.menu).tint(AGTheme.amber)
+                        ForEach(camera.availableVideoFPSOptions, id: \.self) { Text("\($0)fps").tag($0) }
+                    }
+                    .pickerStyle(.menu).tint(AGTheme.amber)
+                    .onChange(of: settings.videoFPS) { _, fps in
+                        camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: fps, stabilizationEnabled: settings.videoStabilizationEnabled)
+                    }
+                }
+                if let warn = camera.lastVideoFormatWarning {
+                    Text(warn)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(AGTheme.danger)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 HStack {
                     Picker("Codec", selection: $settings.videoCodec) {
@@ -317,10 +333,37 @@ public struct AGProDrawer: View {
                     }.pickerStyle(.menu).tint(AGTheme.amber)
                 }
                 .onChange(of: settings.videoColorProfile) { _, p in
-                    camera.applyVideoColorProfile(p, resolution: settings.videoResolution, fps: settings.videoFPS)
+                    camera.applyVideoColorProfile(p, resolution: settings.videoResolution, fps: settings.videoFPS, stabilizationEnabled: settings.videoStabilizationEnabled)
                 }
+                Toggle("Video Stabilization", isOn: $settings.videoStabilizationEnabled)
+                    .font(.system(size: 12)).foregroundStyle(AGTheme.bone).tint(AGTheme.amber)
+                    .onChange(of: settings.videoStabilizationEnabled) { _, on in
+                        camera.setVideoStabilizationEnabled(on)
+                    }
+                Toggle("Bake Styles & Beauty into Video", isOn: $settings.applyEffectsToVideo)
+                    .font(.system(size: 12)).foregroundStyle(AGTheme.bone).tint(AGTheme.amber)
                 Toggle("External Storage Recording", isOn: $settings.recordToExternalStorage)
                     .font(.system(size: 12)).foregroundStyle(AGTheme.bone).tint(AGTheme.amber)
+                if settings.recordToExternalStorage {
+                    HStack {
+                        Text(settings.externalStoragePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "No folder chosen (temp fallback)")
+                            .font(.system(size: 10))
+                            .foregroundStyle(settings.externalStoragePath == nil ? AGTheme.danger : AGTheme.muted)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("Choose Folder") { showFolderPicker = true }
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(AGTheme.amber)
+                    }
+                }
+            }
+        }
+        .fileImporter(isPresented: $showFolderPicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { res in
+            if case .success(let urls) = res, let folder = urls.first {
+                _ = folder.startAccessingSecurityScopedResource()
+                settings.externalStoragePath = folder.path
+                settings.save()
+                appState.showToast("External folder: \(folder.lastPathComponent)")
             }
         }
     }

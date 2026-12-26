@@ -7,8 +7,11 @@ public struct CameraView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var baseZoomFactor: CGFloat = 1.0
+    @State private var isPinchingZoom = false
     @State private var showReticles = false
     @State private var reticleLocation: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    @State private var drawerDetentHeight: CGFloat = 260
+    @State private var drawerDragOffset: CGFloat = 0
 
     public init() {}
 
@@ -18,8 +21,9 @@ public struct CameraView: View {
                 AGTheme.obsidian.ignoresSafeArea()
 
                 // MARK: Adaptive Viewfinder — Hardware Zero-Heat Preview OR GPU Metal Effects Preview
+                let usingGPUViewfinder = settings.needsGPUViewfinder || appState.isLongExposureActive || appState.isAstroCapturing || appState.isPanoramaCapturing
                 ZStack {
-                    if settings.needsGPUViewfinder || appState.isLongExposureActive || appState.isAstroCapturing || appState.isPanoramaCapturing {
+                    if usingGPUViewfinder {
                         AGMetalView(
                             image: appState.previewCIImage,
                             renderer: appState.renderer,
@@ -27,6 +31,7 @@ public struct CameraView: View {
                             fitMode: settings.previewFitMode,
                             showZebra: settings.overlays.showZebra,
                             zebraThreshold: settings.overlays.zebraThreshold,
+                            showClipping: settings.overlays.showClippingWarnings,
                             showPeaking: settings.overlays.showFocusPeaking
                         )
                         .ignoresSafeArea()
@@ -34,6 +39,26 @@ public struct CameraView: View {
                         // ZERO GPU SHADER OVERHEAD: Apple native hardware compositor (ice-cold, true 60fps!)
                         IGHardwarePreviewView(camera: camera, fitMode: settings.previewFitMode)
                             .ignoresSafeArea()
+                            .overlay {
+                                // Subtle aspect-ratio crop frame guide so hardware preview matches saved rear/front crop
+                                GeometryReader { pGeo in
+                                    let disp = AGMath.imageDisplayRect(
+                                        imageSize: camera.activePreviewImageSize,
+                                        containerSize: pGeo.size,
+                                        fitMode: settings.previewFitMode
+                                    )
+                                    let target = AGMath.aspectCropRect(for: disp.size, aspectRatio: settings.aspectRatio.ratio)
+                                        .offsetBy(dx: disp.origin.x, dy: disp.origin.y)
+                                    if abs(target.width - disp.width) > 2 || abs(target.height - disp.height) > 2 {
+                                        Path { path in
+                                            path.addRect(CGRect(origin: .zero, size: pGeo.size))
+                                            path.addRect(target)
+                                        }
+                                        .fill(Color.black.opacity(0.42), style: FillStyle(eoFill: true))
+                                        .allowsHitTesting(false)
+                                    }
+                                }
+                            }
                     }
 
                     if !camera.isAuthorized, let msg = camera.authorizationMessage {
@@ -62,24 +87,56 @@ public struct CameraView: View {
                         )
                     }
 
-                    // Independent AF & AE Reticles
+                    // Independent AF & AE Reticles positioned accurately:
+                    // - GPU preview (`AGMetalView`) crops to `aspectRatio` before fitting -> pass `aspectRatio.ratio`.
+                    // - Hardware preview (`IGHardwarePreviewView`) displays full sensor with translucent mask -> pass `nil`.
+                    let activeImgSize = camera.activePreviewImageSize
+                    let activeCropRatio: Double? = usingGPUViewfinder ? settings.aspectRatio.ratio : nil
                     if let fp = camera.focusPoint, showReticles {
+                        let screenFP = AGMath.cropAwareViewPoint(
+                            fromNormalizedImagePoint: fp,
+                            imageSize: activeImgSize,
+                            aspectRatio: activeCropRatio,
+                            containerSize: geo.size,
+                            fitMode: settings.previewFitMode
+                        )
                         AGReticleView(isExposure: false, isLocked: camera.isAFLocked)
-                            .position(x: fp.x * geo.size.width, y: fp.y * geo.size.height)
+                            .position(screenFP)
                             .gesture(
-                                DragGesture().onChanged { val in
-                                    let p = CGPoint(x: val.location.x / geo.size.width, y: val.location.y / geo.size.height)
-                                    camera.setSeparateFocusPoint(p, lock: true)
+                                DragGesture(coordinateSpace: .named("viewfinder")).onChanged { val in
+                                    if let p = AGMath.cropAwareNormalizedImagePoint(
+                                        fromViewTap: val.location,
+                                        imageSize: activeImgSize,
+                                        aspectRatio: activeCropRatio,
+                                        containerSize: geo.size,
+                                        fitMode: settings.previewFitMode
+                                    ) {
+                                        camera.setSeparateFocusPoint(p, lock: true)
+                                    }
                                 }
                             )
                     }
                     if let ep = camera.exposurePoint, ep != camera.focusPoint, showReticles {
+                        let screenEP = AGMath.cropAwareViewPoint(
+                            fromNormalizedImagePoint: ep,
+                            imageSize: activeImgSize,
+                            aspectRatio: activeCropRatio,
+                            containerSize: geo.size,
+                            fitMode: settings.previewFitMode
+                        )
                         AGReticleView(isExposure: true, isLocked: camera.isAELocked)
-                            .position(x: ep.x * geo.size.width, y: ep.y * geo.size.height)
+                            .position(screenEP)
                             .gesture(
-                                DragGesture().onChanged { val in
-                                    let p = CGPoint(x: val.location.x / geo.size.width, y: val.location.y / geo.size.height)
-                                    camera.setSeparateExposurePoint(p, lock: true)
+                                DragGesture(coordinateSpace: .named("viewfinder")).onChanged { val in
+                                    if let p = AGMath.cropAwareNormalizedImagePoint(
+                                        fromViewTap: val.location,
+                                        imageSize: activeImgSize,
+                                        aspectRatio: activeCropRatio,
+                                        containerSize: geo.size,
+                                        fitMode: settings.previewFitMode
+                                    ) {
+                                        camera.setSeparateExposurePoint(p, lock: true)
+                                    }
                                 }
                             )
                     }
@@ -102,13 +159,19 @@ public struct CameraView: View {
                             .shadow(color: .black.opacity(0.65), radius: 12)
                     }
                 }
+                .coordinateSpace(name: "viewfinder")
                 .contentShape(Rectangle())
                 .gesture(
                     SpatialTapGesture().onEnded { tap in
-                        let norm = CGPoint(
-                            x: AGMath.clamp(Double(tap.location.x / geo.size.width), min: 0.05, max: 0.95),
-                            y: AGMath.clamp(Double(tap.location.y / geo.size.height), min: 0.05, max: 0.95)
-                        )
+                        // Round-4 fix: crop-aware focus mapping matches whichever preview is actually displayed
+                        // (cropped `AGMetalView` vs full-sensor masked `IGHardwarePreviewView`)!
+                        guard let norm = AGMath.cropAwareNormalizedImagePoint(
+                            fromViewTap: tap.location,
+                            imageSize: camera.activePreviewImageSize,
+                            aspectRatio: usingGPUViewfinder ? settings.aspectRatio.ratio : nil,
+                            containerSize: geo.size,
+                            fitMode: settings.previewFitMode
+                        ) else { return }
                         appState.currentLoupeCenter = norm
                         if appState.selectedMode == .portrait {
                             settings.renderConfig.portrait.focusPointX = norm.x
@@ -123,10 +186,15 @@ public struct CameraView: View {
                 .simultaneousGesture(
                     MagnificationGesture()
                         .onChanged { value in
+                            if !isPinchingZoom {
+                                isPinchingZoom = true
+                                baseZoomFactor = camera.zoomFactor
+                            }
                             camera.setZoomFactor(baseZoomFactor * value)
                         }
                         .onEnded { _ in
                             baseZoomFactor = camera.zoomFactor
+                            isPinchingZoom = false
                         }
                 )
 
@@ -169,6 +237,14 @@ public struct CameraView: View {
                     .padding(.horizontal, 14)
                     .padding(.top, 8)
 
+                    // Optional TOP placement for draggable advanced panel (Styles / Beauty / Pro)
+                    if settings.controlPanelPlacement == .top, let drawer = appState.activeDrawer {
+                        draggableDrawerContainer(drawer: drawer, maxHeight: geo.size.height * 0.56)
+                            .padding(.horizontal, 10)
+                            .padding(.top, 8)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+
                     Spacer()
 
                     // GCam Dual Exposure Live Sliders (Highlights & Shadows)
@@ -209,18 +285,12 @@ public struct CameraView: View {
                         .padding(.bottom, 8)
                     }
 
-                    // Active Drawer (Styles / Beauty / Pro)
-                    if let drawer = appState.activeDrawer {
-                        Group {
-                            switch drawer {
-                            case .styles: AGStylesDrawer()
-                            case .beauty: AGBeautyDrawer()
-                            case .pro: AGProDrawer()
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.bottom, 10)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    // Default BOTTOM placement: draggable 3-detent panel (Collapsed / Half / Expanded)
+                    if settings.controlPanelPlacement == .bottom, let drawer = appState.activeDrawer {
+                        draggableDrawerContainer(drawer: drawer, maxHeight: geo.size.height * 0.56)
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 8)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
                     // Bottom Ergonomic Control Deck
@@ -237,6 +307,9 @@ public struct CameraView: View {
         .onChange(of: appState.showingSettings) { _, _ in appState.syncSubsystemPowerStates() }
         .onChange(of: appState.showingLUTStudio) { _, _ in appState.syncSubsystemPowerStates() }
         .onChange(of: appState.selectedMode) { _, _ in appState.syncSubsystemPowerStates() }
+        .onChange(of: camera.zoomFactor) { _, z in
+            if !isPinchingZoom { baseZoomFactor = z }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 appState.syncSubsystemPowerStates()
@@ -412,6 +485,9 @@ public struct CameraView: View {
                         let isSelected = camera.activeLens?.id == lens.id || (camera.activeLens == nil && lens.displayName == "1×")
                         Button {
                             camera.selectLens(lens)
+                            if appState.selectedMode == .video {
+                                camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: settings.videoFPS, stabilizationEnabled: settings.videoStabilizationEnabled)
+                            }
                         } label: {
                             Text(lens.displayName)
                                 .font(AGTheme.readoutFont(size: 12, weight: .bold))
@@ -496,6 +572,9 @@ public struct CameraView: View {
 
                 Button {
                     camera.toggleFrontRearCamera()
+                    if appState.selectedMode == .video {
+                        camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: settings.videoFPS, stabilizationEnabled: settings.videoStabilizationEnabled)
+                    }
                 } label: {
                     Image(systemName: "arrow.triangle.2.circlepath.camera")
                         .font(.system(size: 20, weight: .semibold))
@@ -528,6 +607,52 @@ public struct CameraView: View {
                 .padding(.horizontal, 11).padding(.vertical, 7)
                 .agGlassPill(highlighted: active)
         }
+    }
+
+    @ViewBuilder
+    private func draggableDrawerContainer(drawer: AGDrawerType, maxHeight: CGFloat) -> some View {
+        let isTop = (settings.controlPanelPlacement == .top)
+        let collapsed: CGFloat = 128
+        let half: CGFloat = min(270, maxHeight * 0.65)
+        let expanded: CGFloat = min(430, maxHeight)
+        let liveHeight = AGMath.clamp(Double(drawerDetentHeight + drawerDragOffset), min: Double(collapsed - 10), max: Double(expanded + 20))
+
+        VStack(spacing: 4) {
+            Capsule()
+                .fill(Color.white.opacity(0.38))
+                .frame(width: 40, height: 5)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture()
+                        .onChanged { val in
+                            drawerDragOffset = isTop ? val.translation.height : -val.translation.height
+                        }
+                        .onEnded { val in
+                            let delta = isTop ? val.translation.height : -val.translation.height
+                            let target = drawerDetentHeight + delta
+                            let snaps = [collapsed, half, expanded]
+                            let nearest = snaps.min(by: { abs($0 - target) < abs($1 - target) }) ?? half
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                drawerDetentHeight = nearest
+                                drawerDragOffset = 0
+                            }
+                            AGHaptics.tick()
+                        }
+                )
+
+            Group {
+                switch drawer {
+                case .styles: AGStylesDrawer()
+                case .beauty: AGBeautyDrawer()
+                case .pro: AGProDrawer()
+                }
+            }
+            .frame(maxHeight: CGFloat(liveHeight))
+        }
+        .background(AGTheme.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(AGTheme.glassBorder, lineWidth: 0.7))
     }
 
     private func formatDuration(_ sec: Double) -> String {

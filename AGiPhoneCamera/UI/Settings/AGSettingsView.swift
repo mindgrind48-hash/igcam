@@ -64,6 +64,9 @@ public struct AGSettingsView: View {
                     Picker("Viewfinder Framing", selection: $settings.previewFitMode) {
                         ForEach(IGPreviewFitMode.allCases) { Text($0.rawValue).tag($0) }
                     }
+                    Picker("Advanced Panel Position", selection: $settings.controlPanelPlacement) {
+                        ForEach(IGControlPanelPlacement.allCases) { Text($0.rawValue).tag($0) }
+                    }
                     Toggle("Zero Shutter Lag Priority", isOn: $settings.useZeroShutterLag).tint(AGTheme.amber)
                     Picker("Timer", selection: $settings.timerSeconds) {
                         Text("Off").tag(0)
@@ -155,7 +158,7 @@ public struct AGSettingsView: View {
                 }
 
                 Section("About igcam") {
-                    LabeledContent("Version", value: "1.1.0 (Build 2)")
+                    LabeledContent("Version", value: "1.2.0 (Build 4)")
                     LabeledContent("Bundle ID", value: "com.mindgrind.igcam")
                     LabeledContent("Privacy", value: "100% On-Device Processing")
                     LabeledContent("StylePortCore License", value: "MITNC-1.0 (Shalielie)")
