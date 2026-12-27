@@ -119,7 +119,14 @@ public struct AGLUTStudioView: View {
                 TextField("New name", text: $newName)
                 Button("Save") {
                     if let t = renameTarget {
-                        try? appState.lutEngine.renameLUT(id: t.id, newName: newName)
+                        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        try? appState.lutEngine.renameLUT(id: t.id, newName: trimmed)
+                        if !trimmed.isEmpty {
+                            for i in settings.renderConfig.activeLUTs.indices where settings.renderConfig.activeLUTs[i].lutID == t.id {
+                                settings.renderConfig.activeLUTs[i].name = trimmed
+                            }
+                            settings.save()
+                        }
                         appState.reloadLUTLibrary()
                     }
                     renameTarget = nil

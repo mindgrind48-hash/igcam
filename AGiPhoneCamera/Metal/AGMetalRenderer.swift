@@ -254,8 +254,9 @@ public final class AGMetalRenderer: @unchecked Sendable {
         var writeColor = accColorB
         var readWeight = accWeightA
         var writeWeight = accWeightB
+        var didAccumulateAny = false
 
-        for (idx, frame) in frames.enumerated() {
+        for frame in frames {
             guard let frameTex = makeRGBA16FloatTexture(from: frame, extent: bounds),
                   let cmd = queue.makeCommandBuffer(),
                   let enc = cmd.makeComputeCommandEncoder() else {
@@ -265,7 +266,7 @@ public final class AGMetalRenderer: @unchecked Sendable {
                 weightSum: 0,
                 ghostThreshold: ghostThreshold,
                 wellExposedSigma: wellExposedSigma,
-                isFirstFrame: idx == 0 ? 1.0 : 0.0
+                isFirstFrame: didAccumulateAny ? 0.0 : 1.0
             )
             enc.setComputePipelineState(mergePipe)
             enc.setTexture(refTex, index: 0)
@@ -281,7 +282,9 @@ public final class AGMetalRenderer: @unchecked Sendable {
             cmd.waitUntilCompleted()
             swap(&readColor, &writeColor)
             swap(&readWeight, &writeWeight)
+            didAccumulateAny = true
         }
+        guard didAccumulateAny else { return nil }
 
         guard let cmd = queue.makeCommandBuffer(),
               let enc = cmd.makeComputeCommandEncoder() else { return nil }

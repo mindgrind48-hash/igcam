@@ -186,12 +186,14 @@ public final class AGVideoEngine: ObservableObject {
             into input: AVAssetWriterInput,
             adaptor: AVAssetWriterInputPixelBufferAdaptor,
             writer: AVAssetWriter,
+            gate: SubmissionGate,
             backpressure: IGVideoBackpressureTracker,
             onFail: () -> Void
         ) {
             let res = video.drain(
                 isReady: { writer.status == .writing && input.isReadyForMoreMediaData },
                 append: { next in
+                    gate.ensureSessionStarted(writer: writer, at: next.pts)
                     if adaptor.append(next.buffer, withPresentationTime: next.pts) {
                         backpressure.recordVideoAppended(pts: next.pts)
                         return true
@@ -454,9 +456,8 @@ public final class AGVideoEngine: ObservableObject {
                 return
             }
 
-            self.gate.ensureSessionStarted(writer: writer, at: presentationTime)
             // Drain any previously buffered video & audio samples in strict FIFO order first
-            self.retryBuffers.drainVideo(into: vIn, adaptor: adaptor, writer: writer, backpressure: self.backpressure) {
+            self.retryBuffers.drainVideo(into: vIn, adaptor: adaptor, writer: writer, gate: self.gate, backpressure: self.backpressure) {
                 self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed draining buffered video frame.")
             }
             self.retryBuffers.drainAudio(into: aIn, writer: writer, backpressure: self.backpressure) {
@@ -514,6 +515,7 @@ public final class AGVideoEngine: ObservableObject {
             }
 
             if self.retryBuffers.video.isEmpty && vIn.isReadyForMoreMediaData {
+                self.gate.ensureSessionStarted(writer: writer, at: presentationTime)
                 if adaptor.append(bufferToAppend, withPresentationTime: presentationTime) {
                     self.backpressure.recordVideoAppended(pts: presentationTime)
                 } else {
@@ -536,6 +538,11 @@ public final class AGVideoEngine: ObservableObject {
                 self.reportWriterFailureIfNeeded(writer: writer, fallback: "Video writer stopped during audio append.")
                 return
             }
+            // Drain buffered video first so a deferred frame 0 can start the writer session promptly
+            self.retryBuffers.drainVideo(into: vIn, adaptor: adaptor, writer: writer, gate: self.gate, backpressure: self.backpressure) {
+                self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed draining buffered video frame.")
+            }
+            guard writer.status == .writing else { return }
             guard self.gate.hasStartedSession() else { return }
             guard self.backpressure.acceptAudioTimestamp(pts) else { return }
             if let lastQueued = self.retryBuffers.audio.lastItem?.pts, CMTimeCompare(pts, lastQueued) <= 0 {
@@ -543,10 +550,7 @@ public final class AGVideoEngine: ObservableObject {
                 return
             }
 
-            // Drain older buffered audio & video first to preserve strict chronological order
-            self.retryBuffers.drainVideo(into: vIn, adaptor: adaptor, writer: writer, backpressure: self.backpressure) {
-                self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed draining buffered video frame.")
-            }
+            // Drain older buffered audio first to preserve strict chronological order
             self.retryBuffers.drainAudio(into: aIn, writer: writer, backpressure: self.backpressure) {
                 self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed draining buffered audio sample.")
             }
@@ -582,8 +586,7 @@ public final class AGVideoEngine: ObservableObject {
                 return
             }
 
-            self.gate.ensureSessionStarted(writer: writer, at: presentationTime)
-            self.retryBuffers.drainVideo(into: vIn, adaptor: adaptor, writer: writer, backpressure: self.backpressure) {
+            self.retryBuffers.drainVideo(into: vIn, adaptor: adaptor, writer: writer, gate: self.gate, backpressure: self.backpressure) {
                 self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed draining buffered video frame.")
             }
             self.retryBuffers.drainAudio(into: aIn, writer: writer, backpressure: self.backpressure) {
@@ -615,8 +618,13 @@ public final class AGVideoEngine: ObservableObject {
 
             let bypassColor = Self.shouldBypassColorConversion(for: cfg.colorProfile)
             CVBufferPropagateAttachments(sourceBuffer, dest)
+            if bypassColor && cfg.colorProfile == .appleLog,
+               CVBufferCopyAttachment(dest, kCVImageBufferLogTransferFunctionKey, nil) == nil {
+                CVBufferSetAttachment(dest, kCVImageBufferLogTransferFunctionKey, kCVImageBufferLogTransferFunction_AppleLog, .shouldPropagate)
+            }
             self.ciContext.render(cropped, to: dest, bounds: outBounds, colorSpace: bypassColor ? nil : (cfg.colorSpace ?? CGColorSpaceCreateDeviceRGB()))
             if self.retryBuffers.video.isEmpty && vIn.isReadyForMoreMediaData {
+                self.gate.ensureSessionStarted(writer: writer, at: presentationTime)
                 if adaptor.append(dest, withPresentationTime: presentationTime) {
                     self.backpressure.recordVideoAppended(pts: presentationTime)
                 } else {
@@ -663,11 +671,10 @@ public final class AGVideoEngine: ObservableObject {
                     cont.resume(returning: false)
                     return
                 }
-                let started = self.gate.hasStartedSession()
                 guard let vIn = finishHandles?.vIn, let aIn = finishHandles?.aIn, let adaptor = finishHandles?.adaptor else {
                     self.backpressure.recordVideoWriterBusyDrops(self.retryBuffers.video.discardAll())
                     self.backpressure.recordAudioWriterBusyDrops(self.retryBuffers.audio.discardAll())
-                    cont.resume(returning: started)
+                    cont.resume(returning: self.gate.hasStartedSession())
                     return
                 }
 
@@ -676,7 +683,8 @@ public final class AGVideoEngine: ObservableObject {
                     drainState.resumed = true
                     drainState.timeoutItem?.cancel()
                     drainState.timeoutItem = nil
-                    cont.resume(returning: started)
+                    // Query live session-started state AFTER drainVideo so a deferred frame 0 is never discarded!
+                    cont.resume(returning: self.gate.hasStartedSession())
                 }
 
                 func finishVideo() {
@@ -704,7 +712,7 @@ public final class AGVideoEngine: ObservableObject {
                 }
 
                 // Initial immediate drain pass
-                self.retryBuffers.drainVideo(into: vIn, adaptor: adaptor, writer: writer, backpressure: self.backpressure) {
+                self.retryBuffers.drainVideo(into: vIn, adaptor: adaptor, writer: writer, gate: self.gate, backpressure: self.backpressure) {
                     self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed draining trailing video frame.")
                 }
                 self.retryBuffers.drainAudio(into: aIn, writer: writer, backpressure: self.backpressure) {
@@ -731,7 +739,7 @@ public final class AGVideoEngine: ObservableObject {
                 if !drainState.videoDone {
                     vIn.requestMediaDataWhenReady(on: self.writerQueue) { [weak self] in
                         guard let self, !drainState.videoDone else { return }
-                        self.retryBuffers.drainVideo(into: vIn, adaptor: adaptor, writer: writer, backpressure: self.backpressure) {
+                        self.retryBuffers.drainVideo(into: vIn, adaptor: adaptor, writer: writer, gate: self.gate, backpressure: self.backpressure) {
                             self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed draining trailing video frame.")
                         }
                         if writer.status != .writing {

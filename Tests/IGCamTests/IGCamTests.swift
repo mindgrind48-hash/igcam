@@ -805,11 +805,35 @@ final class IGCamTests: XCTestCase {
 
         let disconnected = IGRuntimeErrorDecision.classify(errorCode: AVError.Code.deviceNotConnected.rawValue)
         XCTAssertFalse(disconnected.recoverable)
+        XCTAssertTrue(disconnected.needsReconfigure)
+
+        let interrupted = IGRuntimeErrorDecision.classify(errorCode: AVError.Code.sessionWasInterrupted.rawValue)
+        XCTAssertFalse(interrupted.recoverable)
+        XCTAssertFalse(interrupted.needsReconfigure)
 
         var budget = IGRuntimeRecoveryBudget(maxAttempts: 2, windowSeconds: 10.0)
         XCTAssertTrue(budget.consumeIfAllowed(now: 1.0))
         XCTAssertTrue(budget.consumeIfAllowed(now: 3.0))
         XCTAssertFalse(budget.consumeIfAllowed(now: 5.0)) // capped inside 10s window
         XCTAssertTrue(budget.consumeIfAllowed(now: 12.0)) // allowed again once first attempt ages out
+    }
+
+    func testPanoramaStopWaitsForInFlightRenderBeforeFinalizing() async {
+        let tracker = IGPanoramaSessionTracker()
+        let sid = tracker.beginSession(maxFrames: 4)
+        XCTAssertTrue(tracker.requestFrame(sessionID: sid))
+        XCTAssertTrue(tracker.requestFrame(sessionID: sid))
+        XCTAssertEqual(tracker.claimPendingFrame(), sid)
+        XCTAssertEqual(tracker.claimPendingFrame(), sid)
+
+        // Frame 1 finishes before stop; frame 2 finishes 60ms AFTER stop starts draining
+        XCTAssertEqual(tracker.completeRenderAndStore(sessionID: sid, frame: "f1"), 1)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.06) {
+            _ = tracker.completeRenderAndStore(sessionID: sid, frame: "f2")
+        }
+
+        let frames = await tracker.waitForInFlightAndFinalize(sessionID: sid, as: String.self, timeoutSeconds: 1.0)
+        XCTAssertEqual(frames, ["f1", "f2"])
+        XCTAssertEqual(tracker.trackedSessionCount, 0)
     }
 }

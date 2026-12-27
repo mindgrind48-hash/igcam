@@ -78,7 +78,10 @@ public final class AGSettingsStore: ObservableObject {
         var videoCodec: AGVideoCodec
         var videoColorProfile: AGVideoColorProfile
         var videoStabilizationEnabled: Bool
+        var videoLiveBeautyEnabled: Bool?
         var applyEffectsToVideo: Bool?
+        var intervalometerSeconds: Double?
+        var intervalometerCount: Int?
         var controlPanelPlacement: IGControlPanelPlacement?
         var recordToExternalStorage: Bool?
         var externalStoragePath: String?
@@ -155,7 +158,10 @@ public final class AGSettingsStore: ObservableObject {
                 videoCodec = p.videoCodec
                 videoColorProfile = p.videoColorProfile
                 videoStabilizationEnabled = p.videoStabilizationEnabled
+                videoLiveBeautyEnabled = p.videoLiveBeautyEnabled ?? false
                 applyEffectsToVideo = p.applyEffectsToVideo ?? false
+                intervalometerSeconds = p.intervalometerSeconds ?? 3.0
+                intervalometerCount = p.intervalometerCount ?? 5
                 controlPanelPlacement = p.controlPanelPlacement ?? .bottom
                 recordToExternalStorage = p.recordToExternalStorage ?? false
                 externalStoragePath = p.externalStoragePath
@@ -200,7 +206,10 @@ public final class AGSettingsStore: ObservableObject {
                 videoCodec: videoCodec,
                 videoColorProfile: videoColorProfile,
                 videoStabilizationEnabled: videoStabilizationEnabled,
+                videoLiveBeautyEnabled: videoLiveBeautyEnabled,
                 applyEffectsToVideo: applyEffectsToVideo,
+                intervalometerSeconds: intervalometerSeconds,
+                intervalometerCount: intervalometerCount,
                 controlPanelPlacement: controlPanelPlacement,
                 recordToExternalStorage: recordToExternalStorage,
                 externalStoragePath: externalStoragePath,

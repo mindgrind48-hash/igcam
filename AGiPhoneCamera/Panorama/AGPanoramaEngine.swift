@@ -108,16 +108,20 @@ public final class AGPanoramaEngine: @unchecked Sendable {
         }
         let canvasW = max(1, Int((maxX - minX).rounded()))
         let canvasH = max(1, Int((maxY - minY).rounded()))
+        // Guard against Jetsam OOM on huge multi-frame panoramas
+        guard Int64(canvasW) * Int64(canvasH) <= 64_000_000 else {
+            return ([], 0, 0)
+        }
 
-        var accumR = [Double](repeating: 0, count: canvasW * canvasH)
-        var accumG = [Double](repeating: 0, count: canvasW * canvasH)
-        var accumB = [Double](repeating: 0, count: canvasW * canvasH)
-        var accumW = [Double](repeating: 0, count: canvasW * canvasH)
+        var accumR = [Float](repeating: 0, count: canvasW * canvasH)
+        var accumG = [Float](repeating: 0, count: canvasW * canvasH)
+        var accumB = [Float](repeating: 0, count: canvasW * canvasH)
+        var accumW = [Float](repeating: 0, count: canvasW * canvasH)
 
         for (i, f) in frames.enumerated() {
             let ox = Int((Double(offsets[i].x) - minX).rounded())
             let oy = Int((Double(offsets[i].y) - minY).rounded())
-            let halfW = max(1.0, Double(f.width) * 0.5)
+            let halfW = max(Float(1.0), Float(f.width) * 0.5)
             for y in 0..<f.height {
                 let cy = oy + y
                 guard cy >= 0 && cy < canvasH else { continue }
@@ -125,13 +129,13 @@ public final class AGPanoramaEngine: @unchecked Sendable {
                     let cx = ox + x
                     guard cx >= 0 && cx < canvasW else { continue }
                     // Triangular feather weight peaks at frame center and tapers cleanly to 0 at edges
-                    let distFromCenter = abs(Double(x) - halfW) / halfW
-                    let w = max(0.02, 1.0 - distFromCenter)
+                    let distFromCenter = abs(Float(x) - halfW) / halfW
+                    let w = max(Float(0.02), Float(1.0) - distFromCenter)
                     let srcOff = (y * f.width + x) * 4
                     let dstIdx = cy * canvasW + cx
-                    accumR[dstIdx] += Double(f.bytes[srcOff]) * w
-                    accumG[dstIdx] += Double(f.bytes[srcOff + 1]) * w
-                    accumB[dstIdx] += Double(f.bytes[srcOff + 2]) * w
+                    accumR[dstIdx] += Float(f.bytes[srcOff]) * w
+                    accumG[dstIdx] += Float(f.bytes[srcOff + 1]) * w
+                    accumB[dstIdx] += Float(f.bytes[srcOff + 2]) * w
                     accumW[dstIdx] += w
                 }
             }
@@ -142,9 +146,9 @@ public final class AGPanoramaEngine: @unchecked Sendable {
             let w = accumW[p]
             let off = p * 4
             if w > 0.001 {
-                out[off]     = UInt8(AGMath.clamp((accumR[p] / w).rounded(), min: 0, max: 255))
-                out[off + 1] = UInt8(AGMath.clamp((accumG[p] / w).rounded(), min: 0, max: 255))
-                out[off + 2] = UInt8(AGMath.clamp((accumB[p] / w).rounded(), min: 0, max: 255))
+                out[off]     = UInt8(AGMath.clamp(Double((accumR[p] / w).rounded()), min: 0, max: 255))
+                out[off + 1] = UInt8(AGMath.clamp(Double((accumG[p] / w).rounded()), min: 0, max: 255))
+                out[off + 2] = UInt8(AGMath.clamp(Double((accumB[p] / w).rounded()), min: 0, max: 255))
             } else {
                 out[off] = 0; out[off + 1] = 0; out[off + 2] = 0
             }

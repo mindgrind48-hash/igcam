@@ -164,7 +164,9 @@ public struct AGSettingsView: View {
                 }
 
                 Section("About igcam") {
-                    LabeledContent("Version", value: "1.2.0 (Build 4)")
+                    let shortVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+                    let buildNum = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "4"
+                    LabeledContent("Version", value: "\(shortVer) (Build \(buildNum))")
                     LabeledContent("Bundle ID", value: "com.mindgrind.igcam")
                     LabeledContent("Privacy", value: "100% On-Device Processing")
                     LabeledContent("StylePortCore License", value: "MITNC-1.0 (Shalielie)")
@@ -172,6 +174,9 @@ public struct AGSettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            .onDisappear {
+                settings.save()
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") {

@@ -248,6 +248,12 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             let nsErr = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
             let err = nsErr?.localizedDescription ?? "Unknown camera runtime error"
             self.runtimeRecovery.recordError(code: nsErr?.code)
+            let decision = IGRuntimeErrorDecision.classify(errorCode: nsErr?.code)
+            if decision.needsReconfigure {
+                self.sessionQueue.async { [weak self] in
+                    self?.isConfigured = false
+                }
+            }
             AGLogger.camera.error("AVCaptureSession runtime error (code \(nsErr?.code ?? -1)): \(err)")
             Task { @MainActor [weak self] in self?.isRunning = false }
             self.callbacks.invokeLifecycleEvent(.runtimeError(err))
@@ -624,6 +630,9 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             let prevAngle = coord.videoRotationAngleForHorizonLevelPreview
             self.sessionQueue.async {
                 applyAngle(capAngle, prevAngle)
+                if let dev = self.currentDevice {
+                    self.publishDeviceMetadata(dev)
+                }
             }
         }
     }
@@ -639,6 +648,12 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             }
             if let photoConn = self.photoOutput.connection(with: .video), photoConn.isVideoMirroringSupported {
                 photoConn.isVideoMirrored = activeMirrored
+            }
+            DispatchQueue.main.async { [weak self] in
+                if let pConn = self?.attachedPreviewLayer?.connection, pConn.isVideoMirroringSupported {
+                    pConn.automaticallyAdjustsVideoMirroring = false
+                    pConn.isVideoMirrored = activeMirrored
+                }
             }
             Task { @MainActor [weak self] in
                 self?.activeIsMirrored = activeMirrored
@@ -873,6 +888,7 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     public func toggleFrontRearCamera() {
         AGHaptics.detent()
         let nextPos: AVCaptureDevice.Position = (activePosition == .back) ? .front : .back
+        activeLens = nil
         sessionQueue.async { [weak self] in
             self?.configureSessionLocked(position: nextPos, lensID: nil)
         }

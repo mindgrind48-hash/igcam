@@ -14,13 +14,6 @@ public struct AGDetectedFaceRegions: Sendable {
 /// On-device Vision face landmark, person segmentation, and semantic skin-mask engine.
 /// Protects eyes, eyebrows, eyelashes, lips, nostrils, hair, and facial boundaries from skin smoothing.
 public final class AGSkinSegmentationEngine: @unchecked Sendable {
-    private let personRequest: VNGeneratePersonSegmentationRequest = {
-        let req = VNGeneratePersonSegmentationRequest()
-        req.qualityLevel = .balanced
-        req.outputPixelFormat = kCVPixelFormatType_OneComponent8
-        return req
-    }()
-
     public init() {}
 
     /// Builds a face-aware skin mask combining:
@@ -41,8 +34,13 @@ public final class AGSkinSegmentationEngine: @unchecked Sendable {
 
         let landmarkReq = VNDetectFaceLandmarksRequest()
         var requests: [VNRequest] = [landmarkReq]
+        var localPersonReq: VNGeneratePersonSegmentationRequest? = nil
         if includePersonSegmentation {
-            requests.append(personRequest)
+            let req = VNGeneratePersonSegmentationRequest()
+            req.qualityLevel = .balanced
+            req.outputPixelFormat = kCVPixelFormatType_OneComponent8
+            localPersonReq = req
+            requests.append(req)
         }
 
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
@@ -97,7 +95,7 @@ public final class AGSkinSegmentationEngine: @unchecked Sendable {
         }
 
         var personMask: CIImage?
-        if includePersonSegmentation, let obs = personRequest.results?.first {
+        if let localPersonReq, let obs = localPersonReq.results?.first {
             let pMask = CIImage(cvPixelBuffer: obs.pixelBuffer)
             let sx = size.width / max(pMask.extent.width, 1)
             let sy = size.height / max(pMask.extent.height, 1)

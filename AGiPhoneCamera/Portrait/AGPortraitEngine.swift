@@ -95,6 +95,7 @@ public final class AGPortraitEngine: @unchecked Sendable {
         _ input: CIImage,
         settings: AGPortraitSettings,
         depthMap: CIImage? = nil,
+        normalizedDepthMap: CIImage? = nil,
         personMask: CIImage? = nil,
         hairMask: CIImage? = nil,
         skinMask: CIImage? = nil
@@ -102,7 +103,9 @@ public final class AGPortraitEngine: @unchecked Sendable {
         let extent = input.extent
 
         if settings.showDepthMap {
-            if let depth = depthMap {
+            if let norm = normalizedDepthMap {
+                return visualizeDepth(mask: Self.normalizedDisparity(norm, extent: extent), extent: extent)
+            } else if let depth = depthMap {
                 return visualizeDepth(mask: Self.normalizedDisparity(depth, extent: extent), extent: extent)
             } else if let person = personMask {
                 return visualizeDepth(mask: scale(person, to: extent), extent: extent)
@@ -166,7 +169,9 @@ public final class AGPortraitEngine: @unchecked Sendable {
 
         // Virtual portrait lighting (only when we have a real mask!)
         if settings.lightPreset != .none && settings.lightIntensity > 0.01 {
-            let mask = personMask.map { scale($0, to: extent) } ?? depthMap.map { Self.normalizedDisparity($0, extent: extent) }
+            let mask = personMask.map { scale($0, to: extent) }
+                ?? normalizedDepthMap.map { Self.normalizedDisparity($0, extent: extent) }
+                ?? depthMap.map { Self.normalizedDisparity($0, extent: extent) }
             if let mask {
                 result = applyVirtualLighting(result, subjectMask: mask, preset: settings.lightPreset, intensity: settings.lightIntensity)
             }

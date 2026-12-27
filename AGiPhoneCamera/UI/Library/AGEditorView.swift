@@ -14,7 +14,6 @@ public struct AGEditorView: View {
     @State private var showingOriginal = false
     @State private var showMetadata = false
     @State private var tab = 0
-    @State private var rating: Int
     @State private var statusMessage: String?
     @State private var isUnlockingStyles3 = false
     @State private var renderTask: Task<Void, Never>?
@@ -22,7 +21,6 @@ public struct AGEditorView: View {
     public init(item: AGVaultItem) {
         self.item = item
         self._recipe = State(initialValue: item.recipe)
-        self._rating = State(initialValue: item.rating)
     }
 
     public var body: some View {
@@ -81,8 +79,12 @@ public struct AGEditorView: View {
                         recipe.style = AGStyleSettings()
                         recipe.style.look = .agNeutral
                         recipe.style.lookIntensity = 0
+                        recipe.style.texturePreset = .standard
+                        recipe.style.textureIntensity = 0
                         recipe.grading = AGColorGradingSettings()
                         recipe.beauty.reset()
+                        recipe.portrait.isEnabled = false
+                        recipe.activeLUTs = []
                         recipe.processingMode = .stockOff
                         recipe.dynamicRangeLevel = .off
                         recipe.dualExposureHighlights = 0
@@ -273,15 +275,6 @@ public struct AGEditorView: View {
         }
     }
 
-    private func loadFullSourceCI() -> CIImage? {
-        let origURL = appState.library.urlForOriginal(item)
-        if let rawURL = appState.library.urlForRAW(item),
-           let dev = appState.rawEngine.developRAW(url: rawURL, settings: .forNatural(intensity: recipe.processingIntensity)) {
-            return dev
-        }
-        return CIImage(contentsOf: origURL) ?? CIImage(contentsOf: appState.library.urlForRendered(item))
-    }
-
     private func loadPreviewSource() async {
         let origURL = appState.library.urlForOriginal(item)
         let renderedURL = appState.library.urlForRendered(item)
@@ -409,19 +402,27 @@ public struct AGEditorView: View {
                 statusMessage = "Export failed."
                 return
             }
-            _ = await appState.library.saveCapture(
-                renderedData: data,
-                originalData: data,
-                rawData: nil,
-                format: .heif,
-                livePhotoMovieURL: nil,
-                lensLabel: lensLabel,
-                metadata: nil,
-                recipe: currentRecipe,
-                groupLabel: "Export \(format.rawValue)"
-            )
-            statusMessage = "Exported \(format.rawValue) to Photos."
-            AGHaptics.success()
+            switch format {
+            case .png:
+                let ok = await appState.library.saveImageDataToPhotos(data)
+                statusMessage = ok ? "Exported PNG to Photos." : "PNG export failed (check Photos permission)."
+                if ok { AGHaptics.success() } else { AGHaptics.error() }
+            case .heif, .jpeg, .tiff:
+                let capFormat: AGCaptureFormat = (format == .jpeg) ? .jpeg : ((format == .tiff) ? .tiff : .heif)
+                _ = await appState.library.saveCapture(
+                    renderedData: data,
+                    originalData: data,
+                    rawData: nil,
+                    format: capFormat,
+                    livePhotoMovieURL: nil,
+                    lensLabel: lensLabel,
+                    metadata: nil,
+                    recipe: currentRecipe,
+                    groupLabel: "Export \(format.rawValue)"
+                )
+                statusMessage = "Exported \(format.rawValue) to Photos."
+                AGHaptics.success()
+            }
         }
     }
 

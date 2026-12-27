@@ -53,8 +53,10 @@ public final class IGPanoramaSessionTracker: @unchecked Sendable {
         var inFlight: Int = 0
         var accepted: Int = 0
         var isOpen: Bool = true
+        var isDraining: Bool = false
         var isFinalized: Bool = false
         var frames: [Any] = []
+        var drainWaiters: [() -> Void] = []
     }
 
     private let lock = NSLock()
@@ -66,18 +68,23 @@ public final class IGPanoramaSessionTracker: @unchecked Sendable {
     /// Starts a brand-new Panorama session and closes any previously active session without resetting its in-flight counts.
     @discardableResult
     public func beginSession(maxFrames: Int) -> UUID {
+        var waitersToWake: [() -> Void] = []
+        let id = UUID()
         lock.lock()
-        defer { lock.unlock() }
         if let oldID = activeSessionID, var old = sessions[oldID] {
             old.isOpen = false
+            old.isDraining = false
             old.pending = 0
             old.frames.removeAll(keepingCapacity: false)
+            waitersToWake = old.drainWaiters
+            old.drainWaiters.removeAll()
             sessions[oldID] = old
             pruneIfDoneLocked(id: oldID)
         }
-        let id = UUID()
         sessions[id] = SessionState(maxFrames: max(1, maxFrames))
         activeSessionID = id
+        lock.unlock()
+        for w in waitersToWake { w() }
         return id
     }
 
@@ -132,43 +139,117 @@ public final class IGPanoramaSessionTracker: @unchecked Sendable {
         return shouldAccept
     }
 
-    /// Atomically accounts for completion AND appends `frame` under the same lock as `finalizeAndTakeFrames`,
-    /// eliminating any race window where an accepted frame could be lost between background render and MainActor stop!
+    /// Atomically accounts for completion AND appends `frame` under the same lock as `finalizeAndTakeFrames`.
+    /// Also accepts already-claimed `inFlight` renders while the session is in `isDraining` stop state,
+    /// waking stop waiters immediately when `inFlight` reaches zero!
     /// Returns the updated accepted count when stored, or `nil` when rejected.
     @discardableResult
     public func completeRenderAndStore<Frame>(sessionID: UUID, frame: Frame?) -> Int? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard var st = sessions[sessionID] else { return nil }
-        st.inFlight = max(0, st.inFlight - 1)
-        let shouldAccept = (frame != nil) && st.isOpen && !st.isFinalized && activeSessionID == sessionID && st.accepted < st.maxFrames
+        var waitersToWake: [() -> Void] = []
         var acceptedCount: Int? = nil
-        if shouldAccept, let frame {
+        lock.lock()
+        guard var st = sessions[sessionID] else {
+            lock.unlock()
+            return nil
+        }
+        st.inFlight = max(0, st.inFlight - 1)
+        let accepting = (st.isOpen || st.isDraining) && !st.isFinalized && activeSessionID == sessionID && st.accepted < st.maxFrames
+        if frame != nil && accepting, let frame {
             st.accepted += 1
             st.frames.append(frame)
             acceptedCount = st.accepted
         }
+        if st.isDraining && st.inFlight == 0 {
+            waitersToWake = st.drainWaiters
+            st.drainWaiters.removeAll()
+        }
         sessions[sessionID] = st
         pruneIfDoneLocked(id: sessionID)
+        lock.unlock()
+        for w in waitersToWake { w() }
         return acceptedCount
+    }
+
+    /// Closes the session to NEW requests while allowing already-claimed `inFlight` renders to finish
+    /// up to `timeoutSeconds` before finalizing atomically with `finalizeAndTakeFrames`.
+    public func waitForInFlightAndFinalize<Frame>(
+        sessionID: UUID,
+        as type: Frame.Type,
+        timeoutSeconds: Double = 2.0
+    ) async -> [Frame]? {
+        let shouldWait: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard var st = sessions[sessionID], !st.isFinalized else { return false }
+            st.isOpen = false
+            st.pending = 0
+            st.isDraining = true
+            sessions[sessionID] = st
+            return st.inFlight > 0
+        }()
+
+        if shouldWait {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                final class WakeOnce: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var done = false
+                    private let cont: CheckedContinuation<Void, Never>
+                    init(_ cont: CheckedContinuation<Void, Never>) { self.cont = cont }
+                    func wake() {
+                        lock.lock()
+                        guard !done else { lock.unlock(); return }
+                        done = true
+                        lock.unlock()
+                        cont.resume()
+                    }
+                }
+                let gate = WakeOnce(cont)
+                let wakeImmediately: Bool
+                lock.lock()
+                if var st = sessions[sessionID], !st.isFinalized, st.inFlight > 0 {
+                    st.drainWaiters.append { gate.wake() }
+                    sessions[sessionID] = st
+                    wakeImmediately = false
+                } else {
+                    wakeImmediately = true
+                }
+                lock.unlock()
+                if wakeImmediately {
+                    gate.wake()
+                } else {
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + max(0.05, timeoutSeconds)) {
+                        gate.wake()
+                    }
+                }
+            }
+        }
+        return finalizeAndTakeFrames(sessionID: sessionID, as: type)
     }
 
     /// Closes and finalizes a session idempotently, atomically returning every accepted frame.
     /// Returns `nil` if already finalized or unknown.
     public func finalizeAndTakeFrames<Frame>(sessionID: UUID, as _: Frame.Type) -> [Frame]? {
+        var waitersToWake: [() -> Void] = []
         lock.lock()
-        defer { lock.unlock() }
-        guard var st = sessions[sessionID], !st.isFinalized else { return nil }
+        guard var st = sessions[sessionID], !st.isFinalized else {
+            lock.unlock()
+            return nil
+        }
         st.isOpen = false
+        st.isDraining = false
         st.pending = 0
         st.isFinalized = true
         let collected = st.frames.compactMap { $0 as? Frame }
         st.frames.removeAll(keepingCapacity: false)
+        waitersToWake = st.drainWaiters
+        st.drainWaiters.removeAll()
         sessions[sessionID] = st
         if activeSessionID == sessionID {
             activeSessionID = nil
         }
         pruneIfDoneLocked(id: sessionID)
+        lock.unlock()
+        for w in waitersToWake { w() }
         return collected
     }
 
@@ -715,10 +796,10 @@ public struct IGRuntimeErrorDecision: Equatable, Sendable {
         case .deviceNotConnected:
             return IGRuntimeErrorDecision(
                 recoverable: false,
-                needsReconfigure: false,
+                needsReconfigure: true,
                 userGuidance: "Camera device disconnected. Reopen the camera to reconnect."
             )
-        case .deviceIsNotAvailableInBackground, .sessionInterrupted:
+        case .deviceIsNotAvailableInBackground, .sessionWasInterrupted:
             return IGRuntimeErrorDecision(recoverable: false, needsReconfigure: false)
         default:
             return IGRuntimeErrorDecision(recoverable: true, needsReconfigure: false)

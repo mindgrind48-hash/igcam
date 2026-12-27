@@ -94,7 +94,42 @@ public final class AGMonitoringAnalyzer: @unchecked Sendable {
                 }
                 y += strideStep
             }
-        } else if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
+        } else if format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                  format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange {
+            guard let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else {
+                return .empty(binCount: binCount)
+            }
+            let yWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+            let yHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+            let yRowWords = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0) / MemoryLayout<UInt16>.stride
+            let yPtr = yBase.assumingMemoryBound(to: UInt16.self)
+            let isFullRange = (format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+            var y = 0
+            while y < yHeight {
+                let yRow = yPtr + y * yRowWords
+                var x = 0
+                while x < yWidth {
+                    // 10-bit x420 stores significant bits in upper 10 bits of 16-bit word (shifted left by 6)
+                    let raw10 = Double(yRow[x] >> 6)
+                    let luma = isFullRange
+                        ? AGMath.clamp(raw10 / 1023.0, min: 0.0, max: 1.0)
+                        : AGMath.clamp((raw10 - 64.0) / 876.0, min: 0.0, max: 1.0)
+                    let idx = min(binCount - 1, Int(luma * Double(binCount - 1)))
+                    lumaBins[idx] += 1
+                    rBins[idx] += 1
+                    gBins[idx] += 1
+                    bBins[idx] += 1
+                    if luma >= 0.985 { hiClip += 1 }
+                    if luma <= 0.015 { shClip += 1 }
+                    sumLuma += luma
+                    total += 1
+                    x += strideStep
+                }
+                y += strideStep
+            }
+        } else if !CVPixelBufferIsPlanar(pixelBuffer),
+                  format == kCVPixelFormatType_32BGRA,
+                  let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
             let width = CVPixelBufferGetWidth(pixelBuffer)
             let height = CVPixelBufferGetHeight(pixelBuffer)
             let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)

@@ -131,10 +131,17 @@ public final class AGPhotoLibraryEngine: ObservableObject {
         return await withCheckedContinuation { cont in
             PHPhotoLibrary.shared().performChanges({
                 PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
-            }) { ok, _ in
+            }) { ok, error in
+                if let error {
+                    AGLogger.library.error("PhotoKit video save failed: \(error.localizedDescription)")
+                }
                 cont.resume(returning: ok)
             }
         }
+    }
+
+    public func saveImageDataToPhotos(_ data: Data) async -> Bool {
+        (await saveToPhotos(primaryData: data, rawData: nil, livePhotoMovieURL: nil)) != nil
     }
 
     public func urlForRendered(_ item: AGVaultItem) -> URL {
@@ -204,6 +211,7 @@ public final class AGPhotoLibraryEngine: ObservableObject {
         guard let item = items.first(where: { $0.id == id }) else { return }
         try? FileManager.default.removeItem(at: urlForRendered(item))
         try? FileManager.default.removeItem(at: urlForOriginal(item))
+        try? FileManager.default.removeItem(at: vaultDirectory.appendingPathComponent("\(id.uuidString).agrecipe.json"))
         if let raw = urlForRAW(item) { try? FileManager.default.removeItem(at: raw) }
         items.removeAll { $0.id == id }
         persistIndex()

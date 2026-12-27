@@ -182,6 +182,7 @@ public struct AGStylesDrawer: View {
                                 let active = settings.renderConfig.style.grainSize == sz
                                 Button {
                                     settings.renderConfig.style.grainSize = sz
+                                    settings.save()
                                     AGHaptics.tick()
                                 } label: {
                                     Text(sz.rawValue)

@@ -401,6 +401,9 @@ public struct CameraView: View {
                 if let idx = all.firstIndex(of: settings.aspectRatio) {
                     let next = all[(idx + 1) % all.count]
                     settings.aspectRatio = next
+                    if next != .oneOne && settings.centerStage.fullSquareSensor {
+                        settings.centerStage.fullSquareSensor = false
+                    }
                     if camera.activePosition == .front {
                         camera.applyDynamicAspectRatio(next)
                     }
@@ -495,7 +498,7 @@ public struct CameraView: View {
                         .padding(.horizontal, 10).padding(.vertical, 5)
                 } else {
                     ForEach(rearLenses) { lens in
-                        let isSelected = camera.activeLens?.id == lens.id || (camera.activeLens == nil && lens.displayName == "1×")
+                        let isSelected = camera.activePosition == .back && (camera.activeLens?.id == lens.id || (camera.activeLens == nil && lens.displayName == "1×"))
                         Button {
                             guard !captureBusy else { return }
                             camera.selectLens(lens)

@@ -181,6 +181,8 @@ public struct AGProDrawer: View {
                     .frame(maxWidth: .infinity).padding(.vertical, 8)
                     .background(AGTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10))
             }
+            .disabled(appState.isCaptureSessionBusy)
+            .opacity(appState.isCaptureSessionBusy ? 0.45 : 1.0)
         }
     }
 
@@ -267,29 +269,31 @@ public struct AGProDrawer: View {
     }
 
     private var captureSection: some View {
-        VStack(spacing: 10) {
+        let locked = appState.isCaptureSessionBusy
+        return VStack(spacing: 10) {
             HStack {
                 Text("Format").font(.system(size: 12, weight: .medium)).foregroundStyle(AGTheme.bone)
                 Spacer()
                 Picker("Format", selection: $settings.captureFormat) {
                     ForEach(AGCaptureFormat.allCases) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.menu).tint(AGTheme.amber)
+                }.pickerStyle(.menu).tint(AGTheme.amber).disabled(locked)
             }
             HStack {
                 Text("Resolution").font(.system(size: 12, weight: .medium)).foregroundStyle(AGTheme.bone)
                 Spacer()
                 Picker("Res", selection: $settings.resolution) {
                     ForEach(AGResolutionPreference.allCases) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented).frame(width: 190)
+                }.pickerStyle(.segmented).frame(width: 190).disabled(locked)
             }
             HStack {
                 Text("Long Exp Mode").font(.system(size: 12, weight: .medium)).foregroundStyle(AGTheme.bone)
                 Spacer()
                 Picker("LE", selection: $settings.longExposureMode) {
                     ForEach(AGLongExposureMode.allCases) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.menu).tint(AGTheme.amber)
+                }.pickerStyle(.menu).tint(AGTheme.amber).disabled(locked)
             }
             AGLabeledSlider(title: "Stacked Duration", value: $settings.longExposureDurationSeconds, range: 2...30, format: { "\(Int($0))s (stack)" })
+                .disabled(locked)
             HStack {
                 Toggle("Live Photo", isOn: $settings.livePhotoEnabled).tint(AGTheme.amber)
                 Toggle("Zero Lag", isOn: $settings.useZeroShutterLag).tint(AGTheme.amber)

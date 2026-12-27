@@ -65,6 +65,7 @@ public final class AppState: ObservableObject {
         var isBeforeAfter = false
         var cachedSkinMask: CIImage?
         var cachedDepthMap: CIImage?
+        var cachedNormalizedDepthMap: CIImage?
         var activeLiveCaptureStacking = false
         var activeVideoRecording = false
         var activeBakeVideoEffects = false
@@ -171,7 +172,7 @@ public final class AppState: ObservableObject {
             } else if isAstroCapturing {
                 finalizeAstroCapture()
             } else if isPanoramaCapturing {
-                togglePanoramaCapture()
+                stopPanoramaCapture(preserveExistingToast: true)
             }
             motion.stop()
             camera.isHistogramEnabled = false
@@ -200,7 +201,7 @@ public final class AppState: ObservableObject {
         } else if isAstroCapturing {
             finalizeAstroCapture()
         } else if isPanoramaCapturing {
-            togglePanoramaCapture()
+            stopPanoramaCapture(preserveExistingToast: true)
         }
     }
 
@@ -338,8 +339,12 @@ public final class AppState: ObservableObject {
 
         camera.callbacks.setDepthFrameHandler { [weak self] depthData, _ in
             guard let self else { return }
-            let depthImg = AGPortraitEngine.normalizedDisparityImage(from: depthData, targetSize: CGSize(width: 480, height: 640))
-            self.withPipelineState { st in st.cachedDepthMap = depthImg }
+            let rawDepth = AGPortraitEngine.depthImage(from: depthData, targetSize: CGSize(width: 480, height: 640))
+            let normDepth = AGPortraitEngine.normalizedDisparityImage(from: depthData, targetSize: CGSize(width: 480, height: 640))
+            self.withPipelineState { st in
+                st.cachedDepthMap = rawDepth
+                st.cachedNormalizedDepthMap = normDepth
+            }
         }
 
         camera.callbacks.setAudioSampleHandler { [weak self] sample in
@@ -363,7 +368,7 @@ public final class AppState: ObservableObject {
             enum BakeDecision {
                 case skip
                 case overflow
-                case enqueue(config: AGRenderConfiguration, comparing: Bool, skinMask: CIImage?, depthMap: CIImage?, liveBeauty: Bool)
+                case enqueue(config: AGRenderConfiguration, comparing: Bool, skinMask: CIImage?, depthMap: CIImage?, normalizedDepthMap: CIImage?, liveBeauty: Bool)
             }
             var shouldLogDrop = false
             let decision = self.withPipelineState { st -> BakeDecision in
@@ -377,7 +382,7 @@ public final class AppState: ObservableObject {
                     return .overflow
                 }
                 st.pendingVideoBakeFrames += 1
-                return .enqueue(config: st.latestConfig, comparing: st.isBeforeAfter, skinMask: st.cachedSkinMask, depthMap: st.cachedDepthMap, liveBeauty: st.videoLiveBeautyEnabled)
+                return .enqueue(config: st.latestConfig, comparing: st.isBeforeAfter, skinMask: st.cachedSkinMask, depthMap: st.cachedDepthMap, normalizedDepthMap: st.cachedNormalizedDepthMap, liveBeauty: st.videoLiveBeautyEnabled)
             }
             switch decision {
             case .skip:
@@ -387,7 +392,7 @@ public final class AppState: ObservableObject {
                 if shouldLogDrop {
                     AGLogger.video.warning("Baked video queue full (max \(Self.maxPendingVideoBakeFrames)); dropped frame to bound memory.")
                 }
-            case .enqueue(let cfgIn, let comparing, let skinMask, let depthMap, let liveBeauty):
+            case .enqueue(let cfgIn, let comparing, let skinMask, let depthMap, let normDepthMap, let liveBeauty):
                 self.videoBakeQueue.async { [weak self] in
                     guard let self else { return }
                     defer { self.withPipelineState { $0.pendingVideoBakeFrames = max(0, $0.pendingVideoBakeFrames - 1) } }
@@ -407,6 +412,7 @@ public final class AppState: ObservableObject {
                             configuration: cfg,
                             skinMask: skinMask,
                             depthMap: depthMap,
+                            normalizedDepthMap: normDepthMap,
                             isFinalCapture: false
                         )
                         self.videoEngine.appendVideoCIImage(outCI, sourceBuffer: pixelBuffer, presentationTime: pts)
@@ -415,11 +421,11 @@ public final class AppState: ObservableObject {
             }
 
             // Lock-synchronized preview busy flag (zero cross-queue race!)
-            let snap = self.withPipelineState { st -> (config: AGRenderConfiguration, thermal: ProcessInfo.ThermalState, comparing: Bool, shouldAccumulate: Bool, isAstro: Bool, minInterval: Double, stackToken: UUID?, skinMask: CIImage?, depthMap: CIImage?)? in
+            let snap = self.withPipelineState { st -> (config: AGRenderConfiguration, thermal: ProcessInfo.ThermalState, comparing: Bool, shouldAccumulate: Bool, isAstro: Bool, minInterval: Double, stackToken: UUID?, skinMask: CIImage?, depthMap: CIImage?, normalizedDepthMap: CIImage?)? in
                 guard !st.isPreviewBusy else { return nil }
                 st.isPreviewBusy = true
                 let interval = st.isAstro ? st.astroInterval : st.longExpInterval
-                return (st.latestConfig, st.latestThermal, st.isBeforeAfter, st.activeLiveCaptureStacking, st.isAstro, interval, st.activeStackToken, st.cachedSkinMask, st.cachedDepthMap)
+                return (st.latestConfig, st.latestThermal, st.isBeforeAfter, st.activeLiveCaptureStacking, st.isAstro, interval, st.activeStackToken, st.cachedSkinMask, st.cachedDepthMap, st.cachedNormalizedDepthMap)
             }
             guard let s = snap else { return }
 
@@ -531,6 +537,7 @@ public final class AppState: ObservableObject {
                             configuration: s.config,
                             skinMask: s.skinMask,
                             depthMap: s.depthMap,
+                            normalizedDepthMap: s.normalizedDepthMap,
                             isFinalCapture: false
                         )
                     }
@@ -828,11 +835,13 @@ public final class AppState: ObservableObject {
             }
 
             let depthCI = captured.depthData.flatMap { AGPortraitEngine.depthImage(from: $0, targetSize: inputCI.extent.size) }
+            let normDepthCI = captured.depthData.flatMap { AGPortraitEngine.normalizedDisparityImage(from: $0, targetSize: inputCI.extent.size) }
             var finalCI = pipeline.process(
                 inputCI,
                 configuration: config,
                 skinMask: skinMask,
                 depthMap: depthCI,
+                normalizedDepthMap: normDepthCI,
                 personMask: personMask,
                 hairMask: hairMask,
                 isFinalCapture: true
@@ -1107,6 +1116,7 @@ public final class AppState: ObservableObject {
         let recipe = settings.renderConfig
         let lensName = camera.activePhysicalCameraName
         astroFrames.removeAll()
+        astroFramesCount = 0
         astroProgress = 0.0
         guard !frames.isEmpty else { return }
 
@@ -1180,44 +1190,7 @@ public final class AppState: ObservableObject {
 
     public func togglePanoramaCapture() {
         if isPanoramaCapturing {
-            guard let sid = activePanoramaSessionID,
-                  let frames = panoramaTracker.finalizeAndTakeFrames(sessionID: sid, as: CIImage.self) else { return }
-            activePanoramaSessionID = nil
-            isPanoramaCapturing = false
-            if activeCaptureOperation == .panorama { activeCaptureOperation = .idle }
-            syncSubsystemPowerStates()
-            let recipe = settings.renderConfig
-            let lensName = camera.activePhysicalCameraName
-            panoramaFramesCount = 0
-            guard frames.count >= 2 else {
-                showToast("Pan slowly to capture at least 2 frames.")
-                return
-            }
-            Task {
-                let stitched = await Task.detached(priority: .userInitiated) { [panoramaEngine, renderer] () -> (data: Data, w: Int, h: Int)? in
-                    guard let result = panoramaEngine.stitchPanorama(frames),
-                          let cg = renderer.renderToCGImage(result.image),
-                          let data = AGCaptureEngine.encodeImage(cg, as: .heif) else { return nil }
-                    return (data, result.width, result.height)
-                }.value
-                guard let stitched else {
-                    showToast("Panorama stitch failed.")
-                    return
-                }
-                _ = await library.saveCapture(
-                    renderedData: stitched.data,
-                    originalData: stitched.data,
-                    rawData: nil,
-                    format: .heif,
-                    livePhotoMovieURL: nil,
-                    lensLabel: lensName,
-                    metadata: nil,
-                    recipe: recipe,
-                    groupLabel: "Pano \(stitched.w)×\(stitched.h)"
-                )
-                showToast("Panorama saved (\(stitched.w)×\(stitched.h))")
-                AGHaptics.success()
-            }
+            stopPanoramaCapture(preserveExistingToast: false)
         } else {
             guard activeCaptureOperation == .idle else { return }
             panoramaFramesCount = 0
@@ -1227,6 +1200,63 @@ public final class AppState: ObservableObject {
             activeCaptureOperation = .panorama
             syncSubsystemPowerStates()
             addPanoramaSampleFrame()
+        }
+    }
+
+    private func stopPanoramaCapture(preserveExistingToast: Bool) {
+        guard isPanoramaCapturing, let sid = activePanoramaSessionID else { return }
+        activePanoramaSessionID = nil
+        isPanoramaCapturing = false
+        panoramaFramesCount = 0
+        syncSubsystemPowerStates()
+        let recipe = settings.renderConfig
+        let lensName = camera.activePhysicalCameraName
+
+        Task {
+            // Wait up to 2.0s for already-claimed in-flight renders to finish before finalizing!
+            guard let frames = await panoramaTracker.waitForInFlightAndFinalize(
+                sessionID: sid,
+                as: CIImage.self,
+                timeoutSeconds: 2.0
+            ) else {
+                if self.activeCaptureOperation == .panorama { self.activeCaptureOperation = .idle }
+                return
+            }
+            if self.activeCaptureOperation == .panorama { self.activeCaptureOperation = .idle }
+            self.syncSubsystemPowerStates()
+            guard frames.count >= 2 else {
+                if !preserveExistingToast {
+                    self.showToast("Pan slowly to capture at least 2 frames.")
+                }
+                return
+            }
+            let stitched = await Task.detached(priority: .userInitiated) { [panoramaEngine, renderer] () -> (data: Data, w: Int, h: Int)? in
+                guard let result = panoramaEngine.stitchPanorama(frames),
+                      let cg = renderer.renderToCGImage(result.image),
+                      let data = AGCaptureEngine.encodeImage(cg, as: .heif) else { return nil }
+                return (data, result.width, result.height)
+            }.value
+            guard let stitched else {
+                if !preserveExistingToast {
+                    self.showToast("Panorama stitch failed.")
+                }
+                return
+            }
+            _ = await self.library.saveCapture(
+                renderedData: stitched.data,
+                originalData: stitched.data,
+                rawData: nil,
+                format: .heif,
+                livePhotoMovieURL: nil,
+                lensLabel: lensName,
+                metadata: nil,
+                recipe: recipe,
+                groupLabel: "Pano \(stitched.w)×\(stitched.h)"
+            )
+            if !preserveExistingToast {
+                self.showToast("Panorama saved (\(stitched.w)×\(stitched.h))")
+                AGHaptics.success()
+            }
         }
     }
 
