@@ -601,12 +601,13 @@ public struct IGBoundedRetryQueue<Item> {
 
     /// Drains items in strict FIFO order while `isReady()` is true.
     /// Stops immediately on backpressure (`!isReady()`) without dropping un-appended items.
-    /// On append failure (`append(item) == false`), reports `failed = true` and leaves caller to account for remaining items.
+    /// On append failure (`append(item) == false`), leaves the failed item in the queue so
+    /// subsequent `discardAll()` / `count` accounts for it with zero off-by-one loss.
     public mutating func drain(isReady: () -> Bool, append: (Item) -> Bool) -> (appended: Int, failed: Bool) {
         var appended = 0
-        while !storage.isEmpty && isReady() {
-            let next = storage.removeFirst()
+        while let next = storage.first, isReady() {
             if append(next) {
+                storage.removeFirst()
                 appended += 1
             } else {
                 return (appended, true)

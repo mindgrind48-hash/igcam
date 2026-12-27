@@ -748,8 +748,14 @@ final class IGCamTests: XCTestCase {
         XCTAssertFalse(videoQ.enqueue(CMTime(value: 2, timescale: 60)))
         XCTAssertFalse(videoQ.enqueue(CMTime(value: 3, timescale: 60)))
         XCTAssertFalse(videoQ.enqueue(CMTime(value: 4, timescale: 60)))
-        // Forced deadline discard explicitly counts remaining 3 frames instead of silently wiping
+        // Failed append MUST keep the failed item in the queue so discardAll() includes it (no off-by-one!)
+        let failedDrain = videoQ.drain(isReady: { true }, append: { _ in false })
+        XCTAssertEqual(failedDrain.appended, 0)
+        XCTAssertTrue(failedDrain.failed)
+        XCTAssertEqual(videoQ.count, 3)
+        // Forced deadline/failure discard explicitly counts all 3 un-appended frames
         let discarded = videoQ.discardAll()
+        XCTAssertEqual(discarded, 3)
         tracker.recordVideoWriterBusyDrops(discarded)
 
         let snap = tracker.snapshot()
