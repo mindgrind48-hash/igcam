@@ -29,13 +29,59 @@ public final class AGPortraitEngine: @unchecked Sendable {
         return img.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
     }
 
-    /// Normalizes a disparity map to `[0, 1]` (`0 = far`, `1 = near`) cleanly for visualization / masking.
+    /// Computes true min/max normalization `[0, 1]` directly from a `DisparityFloat32` buffer
+    /// (with strided sampling) so depth preview and virtual lighting keep full dynamic range.
+    public static func normalizedDisparityImage(from depthData: AVDepthData, targetSize: CGSize) -> CIImage? {
+        let converted = depthData.converting(toDepthDataType: kCVPixelFormatType_DisparityFloat32)
+        let pb = converted.depthDataMap
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        var minD: Float = .greatestFiniteMagnitude
+        var maxD: Float = -.greatestFiniteMagnitude
+        if let base = CVPixelBufferGetBaseAddress(pb) {
+            let w = CVPixelBufferGetWidth(pb)
+            let h = CVPixelBufferGetHeight(pb)
+            let rowFloats = CVPixelBufferGetBytesPerRow(pb) / MemoryLayout<Float>.stride
+            let ptr = base.assumingMemoryBound(to: Float.self)
+            let step = max(1, min(w, h) / 64)
+            var y = 0
+            while y < h {
+                let row = y * rowFloats
+                var x = 0
+                while x < w {
+                    let v = ptr[row + x]
+                    if v.isFinite {
+                        if v < minD { minD = v }
+                        if v > maxD { maxD = v }
+                    }
+                    x += step
+                }
+                y += step
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+
+        let raw = CIImage(cvPixelBuffer: pb)
+        let sx = targetSize.width / max(raw.extent.width, 1)
+        let sy = targetSize.height / max(raw.extent.height, 1)
+        let scaled = raw.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+        guard minD.isFinite, maxD.isFinite, (maxD - minD) > 1e-5,
+              let mat = CIFilter(name: "CIColorMatrix") else {
+            return scaled
+        }
+        let invSpan = CGFloat(1.0 / (maxD - minD))
+        let bias = CGFloat(-minD / (maxD - minD))
+        mat.setValue(scaled, forKey: kCIInputImageKey)
+        mat.setValue(CIVector(x: invSpan, y: 0, z: 0, w: 0), forKey: "inputRVector")
+        mat.setValue(CIVector(x: 0, y: invSpan, z: 0, w: 0), forKey: "inputGVector")
+        mat.setValue(CIVector(x: 0, y: 0, z: invSpan, w: 0), forKey: "inputBVector")
+        mat.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+        mat.setValue(CIVector(x: bias, y: bias, z: bias, w: 0), forKey: "inputBiasVector")
+        return mat.outputImage ?? scaled
+    }
+
+    /// Clamps a disparity `CIImage` into `[0, 1]` safely when raw `AVDepthData` isn't available.
     public static func normalizedDisparity(_ disparity: CIImage, extent: CGRect) -> CIImage {
         let src = disparity.cropped(to: extent)
-        guard let areaMinMax = CIFilter(name: "CIAreaMinMax") else { return src }
-        areaMinMax.setValue(src, forKey: kCIInputImageKey)
-        areaMinMax.setValue(CIVector(cgRect: extent), forKey: kCIInputExtentKey)
-        // Fallback gentle clamp/contrast when min/max reduction isn't read back on CPU
         if let clamp = CIFilter(name: "CIColorClamp") {
             clamp.setValue(src, forKey: kCIInputImageKey)
             clamp.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputMinComponents")
@@ -98,8 +144,15 @@ public final class AGPortraitEngine: @unchecked Sendable {
             let blurStrength = AGMath.clamp((16.0 - settings.simulatedFStop) / (16.0 - 1.4), min: 0.0, max: 1.0)
             if blurStrength > 0.02 {
                 let scaledMask = scale(personMask, to: extent)
-                let radius = max(1.0, blurStrength * blurStrength * Double(min(extent.width, extent.height)) * 0.028)
-                let blurredBG = applyEdgeCleanBackgroundBlur(input, personMask: scaledMask, extent: extent, radius: radius)
+                let shapeScale: Double
+                switch settings.bokehShape {
+                case .circular: shapeScale = 0.024
+                case .creamy: shapeScale = 0.032
+                case .swirly: shapeScale = 0.028
+                case .hexagonal: shapeScale = 0.026
+                }
+                let radius = max(1.0, blurStrength * blurStrength * Double(min(extent.width, extent.height)) * shapeScale)
+                let blurredBG = applyEdgeCleanBackgroundBlur(input, personMask: scaledMask, extent: extent, radius: radius, shape: settings.bokehShape)
                 if let blend = CIFilter(name: "CIBlendWithMask") {
                     blend.setValue(input, forKey: kCIInputImageKey)
                     blend.setValue(blurredBG, forKey: kCIInputBackgroundImageKey)
@@ -123,8 +176,8 @@ public final class AGPortraitEngine: @unchecked Sendable {
     }
 
     /// Variable-radius blur weighted by `(1 - personMask)` via Apple's `CIMaskedVariableBlur`,
-    /// avoiding subject color bleeding into a halo around shoulders and hair.
-    private func applyEdgeCleanBackgroundBlur(_ input: CIImage, personMask: CIImage, extent: CGRect, radius: Double) -> CIImage {
+    /// avoiding subject color bleeding into a halo around shoulders and hair, with bokeh character modulation.
+    private func applyEdgeCleanBackgroundBlur(_ input: CIImage, personMask: CIImage, extent: CGRect, radius: Double, shape: AGBokehShape) -> CIImage {
         guard let invert = CIFilter(name: "CIColorInvert"),
               let varBlur = CIFilter(name: "CIMaskedVariableBlur") else {
             return input
@@ -134,7 +187,32 @@ public final class AGPortraitEngine: @unchecked Sendable {
         varBlur.setValue(input.clampedToExtent(), forKey: kCIInputImageKey)
         varBlur.setValue(bgMask, forKey: "inputMask")
         varBlur.setValue(radius, forKey: kCIInputRadiusKey)
-        return varBlur.outputImage?.cropped(to: extent) ?? input
+        var blurred = varBlur.outputImage?.cropped(to: extent) ?? input
+
+        switch shape {
+        case .hexagonal:
+            if let disc = CIFilter(name: "CIDiscBlur") {
+                disc.setValue(blurred.clampedToExtent(), forKey: kCIInputImageKey)
+                disc.setValue(max(1.0, radius * 0.35), forKey: kCIInputRadiusKey)
+                if let o = disc.outputImage { blurred = o.cropped(to: extent) }
+            }
+        case .swirly:
+            if let zoom = CIFilter(name: "CIZoomBlur") {
+                zoom.setValue(blurred.clampedToExtent(), forKey: kCIInputImageKey)
+                zoom.setValue(CIVector(x: extent.midX, y: extent.midY), forKey: "inputCenter")
+                zoom.setValue(max(0.5, radius * 0.22), forKey: "inputAmount")
+                if let o = zoom.outputImage { blurred = o.cropped(to: extent) }
+            }
+        case .creamy:
+            if let g = CIFilter(name: "CIGaussianBlur") {
+                g.setValue(blurred.clampedToExtent(), forKey: kCIInputImageKey)
+                g.setValue(max(0.5, radius * 0.18), forKey: kCIInputRadiusKey)
+                if let o = g.outputImage { blurred = o.cropped(to: extent) }
+            }
+        case .circular:
+            break
+        }
+        return blurred
     }
 
     private func scale(_ image: CIImage, to extent: CGRect) -> CIImage {

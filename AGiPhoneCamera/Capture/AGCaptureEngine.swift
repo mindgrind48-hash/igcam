@@ -237,7 +237,8 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Captures a focus-bracket sequence stepping `lensPosition` from `near` to `far`.
+    /// Captures a focus-bracket sequence stepping `lensPosition` from `near` to `far`,
+    /// always restoring autofocus even if any capture throws an error.
     public func captureFocusBracket(
         cameraEngine: AGCameraEngine,
         steps: Int,
@@ -246,23 +247,28 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
     ) async throws -> [AGCapturedFrameData] {
         let safeSteps = max(2, min(steps, 12))
         var results: [AGCapturedFrameData] = []
-        for i in 0..<safeSteps {
-            let t = Float(i) / Float(safeSteps - 1)
-            let pos = nearPosition + (farPosition - nearPosition) * t
-            await cameraEngine.setManualFocus(lensPosition: pos)
-            try await Task.sleep(nanoseconds: 140_000_000) // Allow lens actuator to settle
-            let frame = try await capturePhoto(
-                format: .heif,
-                resolution: .standard12MP,
-                flashMode: .off,
-                livePhoto: false,
-                zeroShutterLag: false,
-                enableDepth: false
-            )
-            results.append(frame)
+        do {
+            for i in 0..<safeSteps {
+                let t = Float(i) / Float(safeSteps - 1)
+                let pos = nearPosition + (farPosition - nearPosition) * t
+                await cameraEngine.setManualFocusAndWait(lensPosition: pos)
+                try await Task.sleep(nanoseconds: 180_000_000) // Allow lens actuator to physically settle
+                let frame = try await capturePhoto(
+                    format: .heif,
+                    resolution: .standard12MP,
+                    flashMode: .off,
+                    livePhoto: false,
+                    zeroShutterLag: false,
+                    enableDepth: false
+                )
+                results.append(frame)
+            }
+            await cameraEngine.setAutoFocus()
+            return results
+        } catch {
+            await cameraEngine.setAutoFocus()
+            throw error
         }
-        await cameraEngine.setAutoFocus()
-        return results
     }
 
     /// Encodes a `CGImage` to TIFF / JPEG / HEIF bytes via `ImageIO`, preserving colour space, metadata,

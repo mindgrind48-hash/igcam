@@ -41,6 +41,8 @@ public final class AGSettingsStore: ObservableObject {
     @Published public var controlPanelPlacement: IGControlPanelPlacement = .bottom
     @Published public var recordToExternalStorage: Bool = false
     @Published public var externalStoragePath: String? = nil
+    @Published public var externalStorageBookmark: Data? = nil
+    private var activeSecurityScopedURL: URL? = nil
     @Published public var savedCameraPresets: [AGCameraPreset] = []
     @Published public var savedRecipes: [AGFilmRecipe] = []
     @Published public var favoriteLookIDs: Set<String> = []
@@ -80,6 +82,7 @@ public final class AGSettingsStore: ObservableObject {
         var controlPanelPlacement: IGControlPanelPlacement?
         var recordToExternalStorage: Bool?
         var externalStoragePath: String?
+        var externalStorageBookmark: Data?
     }
 
     /// True ONLY when live viewfinder needs GPU Core Image / Metal shaders.
@@ -156,6 +159,7 @@ public final class AGSettingsStore: ObservableObject {
                 controlPanelPlacement = p.controlPanelPlacement ?? .bottom
                 recordToExternalStorage = p.recordToExternalStorage ?? false
                 externalStoragePath = p.externalStoragePath
+                externalStorageBookmark = p.externalStorageBookmark
             }
         } else {
             renderConfig = .stockDefault
@@ -199,7 +203,8 @@ public final class AGSettingsStore: ObservableObject {
                 applyEffectsToVideo: applyEffectsToVideo,
                 controlPanelPlacement: controlPanelPlacement,
                 recordToExternalStorage: recordToExternalStorage,
-                externalStoragePath: externalStoragePath
+                externalStoragePath: externalStoragePath,
+                externalStorageBookmark: externalStorageBookmark
             )
             if let data = try? encoder.encode(prefs) {
                 defaults.set(data, forKey: prefsKey)
@@ -213,6 +218,51 @@ public final class AGSettingsStore: ObservableObject {
         }
         defaults.set(hapticsEnabled, forKey: "ag.hapticsEnabled")
         AGHaptics.isEnabled = hapticsEnabled
+    }
+
+    /// Stores a security-scoped bookmark for the selected external folder so access survives app relaunches.
+    public func setExternalStorageFolder(_ url: URL) throws {
+        if let prev = activeSecurityScopedURL {
+            prev.stopAccessingSecurityScopedResource()
+            activeSecurityScopedURL = nil
+        }
+        let started = url.startAccessingSecurityScopedResource()
+        if started {
+            activeSecurityScopedURL = url
+        }
+        let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        externalStorageBookmark = bookmark
+        externalStoragePath = url.path
+        save()
+    }
+
+    /// Resolves and activates the persisted external storage folder bookmark; returns `nil` if stale/missing.
+    public func resolveExternalStorageURL() -> (url: URL?, warning: String?) {
+        guard recordToExternalStorage else { return (nil, nil) }
+        if let data = externalStorageBookmark {
+            var stale = false
+            if let resolved = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
+                if let prev = activeSecurityScopedURL, prev != resolved {
+                    prev.stopAccessingSecurityScopedResource()
+                }
+                if resolved.startAccessingSecurityScopedResource() {
+                    activeSecurityScopedURL = resolved
+                }
+                if stale {
+                    externalStorageBookmark = try? resolved.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+                    save()
+                }
+                if FileManager.default.isWritableFile(atPath: resolved.path) {
+                    return (resolved, nil)
+                }
+                return (nil, "External folder is not writable; saving internally.")
+            }
+            return (nil, "External folder bookmark expired; re-select folder.")
+        }
+        if let path = externalStoragePath, FileManager.default.isWritableFile(atPath: path) {
+            return (URL(fileURLWithPath: path), nil)
+        }
+        return (nil, "No external folder selected; saving internally.")
     }
 
     /// Resets ONLY filters, looks, texture, tone, grain, curves, and active LUTs back to zero.
@@ -267,6 +317,21 @@ public final class AGSettingsStore: ObservableObject {
         controlPanelPlacement = .bottom
         recordToExternalStorage = false
         externalStoragePath = nil
+        externalStorageBookmark = nil
+        if let prev = activeSecurityScopedURL {
+            prev.stopAccessingSecurityScopedResource()
+            activeSecurityScopedURL = nil
+        }
+        astroMaxSeconds = 24.0
+        longExposureDurationSeconds = 4.0
+        longExposureMode = .waterSmoothing
+        exposureBracketCount = 3
+        focusBracketCount = 5
+        intervalometerSeconds = 3.0
+        intervalometerCount = 5
+        preserveOriginals = true
+        hapticsEnabled = true
+        AGHaptics.isEnabled = true
         defaults.removeObject(forKey: configKey)
         defaults.removeObject(forKey: overlaysKey)
         defaults.removeObject(forKey: styles3Key)

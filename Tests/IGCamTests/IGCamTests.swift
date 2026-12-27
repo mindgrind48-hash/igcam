@@ -359,6 +359,23 @@ final class IGCamTests: XCTestCase {
         XCTAssertEqual(s.controlPanelPlacement, .bottom)
         XCTAssertFalse(s.recordToExternalStorage)
         XCTAssertNil(s.externalStoragePath)
+        XCTAssertNil(s.externalStorageBookmark)
+        XCTAssertEqual(s.astroMaxSeconds, 24.0)
+        XCTAssertEqual(s.longExposureDurationSeconds, 4.0)
+        XCTAssertEqual(s.longExposureMode, .waterSmoothing)
+        XCTAssertEqual(s.exposureBracketCount, 3)
+        XCTAssertEqual(s.focusBracketCount, 5)
+        XCTAssertEqual(s.intervalometerSeconds, 3.0)
+        XCTAssertEqual(s.intervalometerCount, 5)
+        XCTAssertTrue(s.preserveOriginals)
+        XCTAssertTrue(s.hapticsEnabled)
+    }
+
+    func testLegacyCameraModeNamesDecodeCleanly() throws {
+        let night = try JSONDecoder().decode(AGCameraMode.self, from: Data("\"Night\"".utf8))
+        XCTAssertEqual(night, .nightSight)
+        let pro = try JSONDecoder().decode(AGCameraMode.self, from: Data("\"Pro\"".utf8))
+        XCTAssertEqual(pro, .photo)
     }
 
     func testPortraitRequiresSoftwareRenderWhenCustomizingApertureOrLighting() {

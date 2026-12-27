@@ -4,7 +4,7 @@ import CoreImage
 
 /// High-frequency live Metal viewfinder wrapping `MTKView` and rendering `CIImage` via `AGMetalRenderer`.
 /// Implements Focus Peaking, Zebra Stripes, and Highlight/Shadow Clipping overlays using our Metal
-/// `agFocusPeakingAndZebra` compute kernel (with graceful Core Image fallback on Simulator!).
+/// `agFocusPeakingAndZebra` compute kernel encoded into a single non-blocking `MTLCommandBuffer`.
 public struct AGMetalView: UIViewRepresentable {
     public let image: CIImage?
     public let renderer: AGMetalRenderer

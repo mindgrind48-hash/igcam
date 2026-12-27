@@ -52,34 +52,52 @@ public final class AppState: ObservableObject {
     @Published public var lastFrontResolutionNote: String? = nil
     @Published public var lastStyles3Status: String? = nil
 
+    private struct PipelineStateSnapshot {
+        var isPreviewBusy = false
+        var isVisionBusy = false
+        var isVideoBakeBusy = false
+        var lastVisionTimestamp: CFAbsoluteTime = 0
+        var latestConfig: AGRenderConfiguration = .stockDefault
+        var latestThermal: ProcessInfo.ThermalState = .nominal
+        var isBeforeAfter = false
+        var cachedSkinMask: CIImage?
+        var cachedDepthMap: CIImage?
+        var activeLiveCaptureStacking = false
+        var activeVideoRecording = false
+        var activeBakeVideoEffects = false
+        var videoLiveBeautyEnabled = false
+        var isLongExp = false
+        var isAstro = false
+        var longExpInterval: Double = 0.25
+        var astroInterval: Double = 0.65
+        var activeStackToken: UUID? = nil
+        var pendingPanoCount = 0
+        var lastStackCaptureTime: CFAbsoluteTime = 0
+    }
+
     private let previewQueue = DispatchQueue(label: "com.mindgrind.igcam.preview", qos: .userInteractive)
     private let visionQueue = DispatchQueue(label: "com.mindgrind.igcam.vision", qos: .utility)
-    nonisolated(unsafe) private var isPreviewBusy = false
-    nonisolated(unsafe) private var isVisionBusy = false
-    nonisolated(unsafe) private var lastVisionTimestamp: CFAbsoluteTime = 0
-    nonisolated(unsafe) private var latestConfigSnapshot: AGRenderConfiguration = .stockDefault
-    nonisolated(unsafe) private var latestThermalSnapshot: ProcessInfo.ThermalState = .nominal
-    nonisolated(unsafe) private var isBeforeAfterSnapshot = false
-    nonisolated(unsafe) private var cachedSkinMaskSafe: CIImage?
-    nonisolated(unsafe) private var cachedDepthMapSafe: CIImage?
-    nonisolated(unsafe) private var activeLiveCaptureStacking = false
-    nonisolated(unsafe) private var activeVideoRecording = false
-    nonisolated(unsafe) private var activeBakeVideoEffects = false
-    nonisolated(unsafe) private var isLongExpSnapshot = false
-    nonisolated(unsafe) private var isAstroSnapshot = false
-    nonisolated(unsafe) private var longExpIntervalSnapshot: Double = 0.25
-    nonisolated(unsafe) private var astroIntervalSnapshot: Double = 0.65
-    nonisolated(unsafe) private var pendingPanoCapture = false
-    nonisolated(unsafe) private var lastStackCaptureTime: CFAbsoluteTime = 0
+    private let videoBakeQueue = DispatchQueue(label: "com.mindgrind.igcam.videobake", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var pipelineState = PipelineStateSnapshot()
     private var configCancellables: Set<AnyCancellable> = []
 
+    private static let maxPanoramaFrames = 12
     private var longExposureFrames: [CIImage] = []
     private var longExposureStart: Date?
+    private var longExposureToken: UUID?
     private var astroFrames: [CIImage] = []
     private var astroStart: Date?
+    private var astroToken: UUID?
     private var panoramaFrames: [CIImage] = []
     private var toastTask: Task<Void, Never>?
     private var latestRawPixelBuffer: CVPixelBuffer?
+
+    private func withPipelineState<T>(_ body: (inout PipelineStateSnapshot) -> T) -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return body(&pipelineState)
+    }
 
     public init() {
         let lut = self.lutEngine
@@ -102,6 +120,20 @@ public final class AppState: ObservableObject {
         syncSubsystemPowerStates()
         Task {
             await camera.requestPermissionsAndStart()
+            // Apply persisted hardware camera preferences right after session starts
+            camera.setMirrorFrontCamera(settings.mirrorFrontCamera)
+            camera.setVideoStabilizationEnabled(settings.videoStabilizationEnabled)
+            camera.setSmartFramingEnabled(settings.centerStage.smartFramingEnabled)
+            if settings.centerStage.fullSquareSensor {
+                settings.aspectRatio = .oneOne
+                camera.applyDynamicAspectRatio(.oneOne)
+            }
+            if settings.recordToExternalStorage {
+                let res = settings.resolveExternalStorageURL()
+                if let warn = res.warning {
+                    showToast(warn)
+                }
+            }
         }
     }
 
@@ -132,28 +164,44 @@ public final class AppState: ObservableObject {
         camera.isHistogramEnabled = !overlayOpen && settings.overlays.showHistogram
 
         // Live GPU preview frame pipeline ONLY runs when preview effects, overlays, stacking, or baked video effects need pixels!
-        // Pure Stock Off video recording delivers RAW buffers directly to AVAssetWriter with 0% Core Image / SwiftUI preview overhead!
+        // Opening Settings/LUT sheet mid-recording MUST NOT freeze video or drop audio/video sync!
         let needsStack = isLongExposureActive || isAstroCapturing || isPanoramaCapturing
         let bakeEffectsToVideo = videoEngine.isRecording && settings.applyEffectsToVideo && (settings.renderConfig.hasAnyActiveProcessing || settings.videoLiveBeautyEnabled)
-        activeLiveCaptureStacking = isLongExposureActive || isAstroCapturing
-        isLongExpSnapshot = isLongExposureActive
-        isAstroSnapshot = isAstroCapturing
-        longExpIntervalSnapshot = max(0.22, settings.longExposureDurationSeconds / 24.0)
-        astroIntervalSnapshot = max(0.25, settings.astroMaxSeconds / 36.0)
-        activeVideoRecording = videoEngine.isRecording
-        activeBakeVideoEffects = bakeEffectsToVideo
-        camera.isVideoFrameDeliveryEnabled = !overlayOpen && videoEngine.isRecording && !bakeEffectsToVideo
+        let needsGPU = needsStack || bakeEffectsToVideo || (!overlayOpen && settings.needsGPUViewfinder)
 
-        let needsGPU = !overlayOpen && (settings.needsGPUViewfinder || needsStack || bakeEffectsToVideo)
+        camera.isVideoFrameDeliveryEnabled = videoEngine.isRecording && !bakeEffectsToVideo
         camera.isLiveFrameProcessingEnabled = needsGPU
 
-        // Push lightweight immutable snapshots for the background preview queue
-        latestConfigSnapshot = settings.renderConfig
-        latestThermalSnapshot = camera.thermalState
-        isBeforeAfterSnapshot = isBeforeAfterComparing
+        let longExpInt = max(0.22, settings.longExposureDurationSeconds / 24.0)
+        let astroInt = max(0.25, settings.astroMaxSeconds / 36.0)
+        let cfgSnap = settings.renderConfig
+        let thermalSnap = camera.thermalState
+        let cmpSnap = isBeforeAfterComparing
+        let beautyVideoOn = settings.videoLiveBeautyEnabled
+        let leActive = isLongExposureActive
+        let astroActive = isAstroCapturing
+        let recActive = videoEngine.isRecording
+        let activeTok = astroActive ? astroToken : (leActive ? longExposureToken : nil)
+
+        withPipelineState { st in
+            st.activeLiveCaptureStacking = leActive || astroActive
+            st.isLongExp = leActive
+            st.isAstro = astroActive
+            st.longExpInterval = longExpInt
+            st.astroInterval = astroInt
+            st.activeStackToken = activeTok
+            st.activeVideoRecording = recActive
+            st.activeBakeVideoEffects = bakeEffectsToVideo
+            st.videoLiveBeautyEnabled = beautyVideoOn
+            st.latestConfig = cfgSnap
+            st.latestThermal = thermalSnap
+            st.isBeforeAfter = cmpSnap
+            if !needsGPU {
+                st.cachedSkinMask = nil
+            }
+        }
 
         if !needsGPU {
-            cachedSkinMaskSafe = nil
             previewCIImage = nil
         }
     }
@@ -171,8 +219,8 @@ public final class AppState: ObservableObject {
 
         camera.onDepthFrame = { [weak self] depthData, _ in
             guard let self else { return }
-            let depthImg = AGPortraitEngine.depthImage(from: depthData, targetSize: CGSize(width: 480, height: 640))
-            self.cachedDepthMapSafe = depthImg
+            let depthImg = AGPortraitEngine.normalizedDisparityImage(from: depthData, targetSize: CGSize(width: 480, height: 640))
+            self.withPipelineState { st in st.cachedDepthMap = depthImg }
         }
 
         camera.onAudioSample = { [weak self] sample in
@@ -183,40 +231,75 @@ public final class AppState: ObservableObject {
         }
 
         camera.onRawVideoSample = { [weak self] pixelBuffer, pts in
-            guard let self, self.activeVideoRecording, !self.activeBakeVideoEffects else { return }
+            guard let self else { return }
+            let shouldSend = self.withPipelineState { $0.activeVideoRecording && !$0.activeBakeVideoEffects }
+            guard shouldSend else { return }
             self.videoEngine.appendVideoFrame(pixelBuffer, presentationTime: pts)
         }
 
         camera.onVideoFrame = { [weak self] pixelBuffer, pts in
             guard let self else { return }
-            // Drop immediately if previous frame is still rendering (zero frame pileup / zero Jetsam spike!)
-            guard !self.isPreviewBusy else { return }
-            self.isPreviewBusy = true
 
-            let config = self.latestConfigSnapshot
-            let thermal = self.latestThermalSnapshot
-            let comparing = self.isBeforeAfterSnapshot
-            let shouldAccumulate = self.activeLiveCaptureStacking
-            let shouldBakeVideo = self.activeVideoRecording && self.activeBakeVideoEffects
+            // Dedicated serial queue for opt-in baked video effects so preview throttling never drops recorded fps!
+            let bakeSnap = self.withPipelineState { st -> (shouldBake: Bool, config: AGRenderConfiguration, comparing: Bool, skinMask: CIImage?, depthMap: CIImage?, liveBeauty: Bool)? in
+                guard st.activeVideoRecording && st.activeBakeVideoEffects && !st.isVideoBakeBusy else { return nil }
+                st.isVideoBakeBusy = true
+                return (true, st.latestConfig, st.isBeforeAfter, st.cachedSkinMask, st.cachedDepthMap, st.videoLiveBeautyEnabled)
+            }
+            if let bake = bakeSnap {
+                self.videoBakeQueue.async { [weak self] in
+                    guard let self else { return }
+                    defer { self.withPipelineState { $0.isVideoBakeBusy = false } }
+                    autoreleasepool {
+                        let fullCI = CIImage(cvPixelBuffer: pixelBuffer)
+                        var cfg = bake.config
+                        if bake.liveBeauty && !cfg.beauty.isEnabled {
+                            cfg.beauty.apply(preset: .natural)
+                        }
+                        let outCI = (!bake.comparing && cfg.hasAnyActiveProcessing)
+                            ? self.pipeline.process(
+                                fullCI,
+                                configuration: cfg,
+                                skinMask: bake.skinMask,
+                                depthMap: bake.depthMap,
+                                isFinalCapture: false
+                            )
+                            : fullCI
+                        self.videoEngine.appendVideoCIImage(outCI, sourceBuffer: pixelBuffer, presentationTime: pts)
+                    }
+                }
+            }
+
+            // Lock-synchronized preview busy flag (zero cross-queue race!)
+            let snap = self.withPipelineState { st -> (config: AGRenderConfiguration, thermal: ProcessInfo.ThermalState, comparing: Bool, shouldAccumulate: Bool, isAstro: Bool, minInterval: Double, stackToken: UUID?, skinMask: CIImage?, depthMap: CIImage?)? in
+                guard !st.isPreviewBusy else { return nil }
+                st.isPreviewBusy = true
+                let interval = st.isAstro ? st.astroInterval : st.longExpInterval
+                return (st.latestConfig, st.latestThermal, st.isBeforeAfter, st.activeLiveCaptureStacking, st.isAstro, interval, st.activeStackToken, st.cachedSkinMask, st.cachedDepthMap)
+            }
+            guard let s = snap else { return }
 
             self.previewQueue.async { [weak self] in
                 guard let self else { return }
-                defer { self.isPreviewBusy = false }
+                defer { self.withPipelineState { $0.isPreviewBusy = false } }
 
                 autoreleasepool {
                     let fullCI = CIImage(cvPixelBuffer: pixelBuffer)
                     let fullMaxEdge = max(fullCI.extent.width, fullCI.extent.height)
 
-                    // Round-4 fix: Panorama renders ONE high-res frame ONLY when user taps `+ FRAME`
-                    // (zero continuous 3840px heat while panning!).
-                    if self.pendingPanoCapture && fullMaxEdge > 0 {
-                        self.pendingPanoCapture = false
+                    // Counter-based on-demand Panorama frame grab (never loses rapid taps, zero heat while panning!)
+                    let takePano = self.withPipelineState { st -> Bool in
+                        guard st.pendingPanoCount > 0 else { return false }
+                        st.pendingPanoCount -= 1
+                        return true
+                    }
+                    if takePano && fullMaxEdge > 0 {
                         let pScale = min(1.0, 3840.0 / fullMaxEdge)
                         let panoCI = pScale < 1.0 ? fullCI.transformed(by: CGAffineTransform(scaleX: pScale, y: pScale)) : fullCI
                         if let cg = self.renderer.renderToCGImage(panoCI) {
                             let ownedPano = CIImage(cgImage: cg)
                             Task { @MainActor [weak self] in
-                                guard let self, self.isPanoramaCapturing else { return }
+                                guard let self, self.isPanoramaCapturing, self.panoramaFrames.count < Self.maxPanoramaFrames else { return }
                                 self.panoramaFrames.append(ownedPano)
                                 self.panoramaFramesCount = self.panoramaFrames.count
                                 AGHaptics.tick()
@@ -224,63 +307,57 @@ public final class AppState: ObservableObject {
                         }
                     }
 
-                    // Round-4 fix: Long Exposure & Astro dynamically space sampling across the ENTIRE selected duration
-                    // (e.g., 30s Long Exp -> ~1.25s/frame, 45s Astro -> ~1.25s/frame)!
-                    if shouldAccumulate && fullMaxEdge > 0 {
-                        let now = CFAbsoluteTimeGetCurrent()
-                        let minInterval = self.isAstroSnapshot ? self.astroIntervalSnapshot : self.longExpIntervalSnapshot
-                        if (now - self.lastStackCaptureTime) >= minInterval {
-                            self.lastStackCaptureTime = now
+                    // Duration-spaced Long Exposure / Astro high-res frame grab tagged with unique session token
+                    if s.shouldAccumulate, let tok = s.stackToken, fullMaxEdge > 0 {
+                        let shouldGrab = self.withPipelineState { st -> Bool in
+                            let now = CFAbsoluteTimeGetCurrent()
+                            guard now - st.lastStackCaptureTime >= s.minInterval else { return false }
+                            st.lastStackCaptureTime = now
+                            return true
+                        }
+                        if shouldGrab {
                             let sScale = min(1.0, 2560.0 / fullMaxEdge)
                             let stackCI = sScale < 1.0 ? fullCI.transformed(by: CGAffineTransform(scaleX: sScale, y: sScale)) : fullCI
                             if let cg = self.renderer.renderToCGImage(stackCI) {
                                 let ownedCI = CIImage(cgImage: cg)
                                 Task { @MainActor [weak self] in
                                     guard let self else { return }
-                                    if self.isLongExposureActive { self.handleLongExposureFrame(ownedCI) }
-                                    if self.isAstroCapturing { self.handleAstroFrame(ownedCI) }
+                                    if s.isAstro {
+                                        self.handleAstroFrame(ownedCI, token: tok)
+                                    } else {
+                                        self.handleLongExposureFrame(ownedCI, token: tok)
+                                    }
                                 }
                             }
                         }
                     }
 
-                    // Optional user opt-in: bake live styles/LUTs/beauty directly into recorded video
-                    if shouldBakeVideo {
-                        let videoOut = (!comparing && config.hasAnyActiveProcessing)
-                            ? self.pipeline.process(
-                                fullCI,
-                                configuration: config,
-                                skinMask: self.cachedSkinMaskSafe,
-                                depthMap: self.cachedDepthMapSafe,
-                                isFinalCapture: false
-                            )
-                            : fullCI
-                        self.videoEngine.appendVideoCIImage(videoOut, sourceBuffer: pixelBuffer, presentationTime: pts)
-                    }
-
                     // Cap live GPU preview to max 960px (and downscale further under heat) so A19 Pro stays cool!
                     var ci = fullCI
-                    let maxEdge = fullMaxEdge
-                    let targetEdge = 960.0 * Double(AGMetalRenderer.thermalPreviewScale(for: thermal))
-                    if maxEdge > targetEdge && maxEdge > 0 {
-                        let s = CGFloat(targetEdge / maxEdge)
-                        ci = ci.transformed(by: CGAffineTransform(scaleX: s, y: s))
+                    let targetEdge = 960.0 * Double(AGMetalRenderer.thermalPreviewScale(for: s.thermal))
+                    if fullMaxEdge > targetEdge && fullMaxEdge > 0 {
+                        let scale = CGFloat(targetEdge / fullMaxEdge)
+                        ci = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
                     }
 
                     // Throttled background Vision face/skin mask (max ~2.5 Hz at 384px — NEVER on MainActor!)
-                    let beautyActive = config.beauty.hasActiveEffect ||
-                        (config.style.texturePreset == .softSkin && config.style.textureIntensity > 0.05)
-                    if beautyActive && thermal != .critical {
-                        let now = CFAbsoluteTimeGetCurrent()
-                        if !self.isVisionBusy && (now - self.lastVisionTimestamp) >= 0.40 {
-                            self.isVisionBusy = true
-                            self.lastVisionTimestamp = now
+                    let beautyActive = s.config.beauty.hasActiveEffect ||
+                        (s.config.style.texturePreset == .softSkin && s.config.style.textureIntensity > 0.05)
+                    if beautyActive && s.thermal != .critical {
+                        let startVision = self.withPipelineState { st -> Bool in
+                            let now = CFAbsoluteTimeGetCurrent()
+                            guard !st.isVisionBusy && (now - st.lastVisionTimestamp) >= 0.40 else { return false }
+                            st.isVisionBusy = true
+                            st.lastVisionTimestamp = now
+                            return true
+                        }
+                        if startVision {
                             let vScale = min(1.0, 384.0 / max(ci.extent.width, ci.extent.height, 1.0))
                             let smallCI = ci.transformed(by: CGAffineTransform(scaleX: vScale, y: vScale))
                             let extent = ci.extent
                             self.visionQueue.async { [weak self] in
                                 guard let self else { return }
-                                defer { self.isVisionBusy = false }
+                                defer { self.withPipelineState { $0.isVisionBusy = false } }
                                 autoreleasepool {
                                     if let cg = self.renderer.renderToCGImage(smallCI) {
                                         let rawMask = self.skinEngine.buildSkinRegions(
@@ -291,25 +368,26 @@ public final class AppState: ObservableObject {
                                         if let rawMask {
                                             let sx = extent.width / max(rawMask.extent.width, 1)
                                             let sy = extent.height / max(rawMask.extent.height, 1)
-                                            self.cachedSkinMaskSafe = rawMask.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                                            let scaledMask = rawMask.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                                            self.withPipelineState { $0.cachedSkinMask = scaledMask }
                                         }
                                     }
                                 }
                             }
                         }
                     } else if !beautyActive {
-                        self.cachedSkinMaskSafe = nil
+                        self.withPipelineState { $0.cachedSkinMask = nil }
                     }
 
                     let outCI: CIImage
-                    if comparing || !config.hasAnyActiveProcessing {
+                    if s.comparing || !s.config.hasAnyActiveProcessing {
                         outCI = ci
                     } else {
                         outCI = self.pipeline.process(
                             ci,
-                            configuration: config,
-                            skinMask: self.cachedSkinMaskSafe,
-                            depthMap: self.cachedDepthMapSafe,
+                            configuration: s.config,
+                            skinMask: s.skinMask,
+                            depthMap: s.depthMap,
                             isFinalCapture: false
                         )
                     }
@@ -323,8 +401,13 @@ public final class AppState: ObservableObject {
     }
 
     public func switchMode(_ mode: AGCameraMode) {
+        let wasVideo = (selectedMode == .video)
         selectedMode = mode
         AGHaptics.detent()
+        if wasVideo && mode != .video {
+            // Restore full-resolution still-photo format when exiting Video mode!
+            camera.restoreStillPhotoFormat()
+        }
         switch mode {
         case .portrait:
             settings.renderConfig.portrait.isEnabled = true
@@ -400,11 +483,16 @@ public final class AppState: ObservableObject {
             var hdrCountLabel = ""
 
             if config.processingMode == .smartHDR && config.hdrLevel != .off && !cap.format.isRAW {
+                // Cap HDR bracket resolution at 24MP to prevent 3-5x 48MP Jetsam memory spikes
+                let bracketRes: AGResolutionPreference = (cap.resolution == .max48MP) ? .balanced24MP : cap.resolution
+                if cap.resolution == .max48MP {
+                    showToast("HDR bracket capped at 24MP for memory safety.")
+                }
                 let bracketFrames = try await captureEngine.captureExposureBracket(
                     frameCount: cap.exposureBracketCount,
                     spreadEV: config.hdrLevel.bracketSpreadEV,
                     preferRAW: false,
-                    resolution: cap.resolution,
+                    resolution: bracketRes,
                     supportedDimensions: supportedDims
                 )
                 let midIdx = bracketFrames.count / 2
@@ -462,10 +550,16 @@ public final class AppState: ObservableObject {
             // preview, run the software Portrait pipeline instead of skipping it via the native HEIC fast path!
             let portraitCustomEffects = wantsPortrait && AGPortraitEngine.requiresSoftwareRender(for: config.portrait)
 
+            // Round-5 fix: also route through software pipeline when requested aspect ratio crops the native sensor!
+            let previewSz = camera.activePreviewImageSize
+            let sensorAspect = (previewSz.height > 0) ? Double(previewSz.width / previewSz.height) : cap.aspectRatio.ratio
+            let cropNeedsSoftware = abs(sensorAspect - cap.aspectRatio.ratio) > 0.025
+
             let needsSoftwarePixelPipeline =
                 hdrFusedCI != nil ||
                 nonPortraitSoftwareEdits ||
                 portraitCustomEffects ||
+                cropNeedsSoftware ||
                 captured.rawDNGData != nil ||
                 cap.mode == .nightSight ||
                 cap.mode == .actionPan ||
@@ -569,9 +663,11 @@ public final class AppState: ObservableObject {
             }
 
             // Optional honest 24MP front-sensor upscale when hardware caps native output below 24MP
+            var didUpscaleFront = false
             if camera.activePosition == .front && cap.upscaleFrontTo24MP {
                 let sr = IGSuperResEngine.upscaleTo24MPIfNeeded(finalCI)
                 finalCI = sr.image
+                didUpscaleFront = sr.wasUpscaled
                 lastFrontResolutionNote = sr.label
             } else if camera.activePosition == .front {
                 let mp = Double(finalCI.extent.width * finalCI.extent.height) / 1_000_000.0
@@ -579,9 +675,11 @@ public final class AppState: ObservableObject {
             }
 
             let outputFormat: AGCaptureFormat = (cap.format == .tiff || cap.format == .jpeg) ? cap.format : .heif
-            // Avoid double-blur in Apple Photos when software Portrait bokeh/lighting is already baked into pixels;
-            // the unbaked native HEIC (with full Depth + PortraitEffectsMatte) stays preserved in `originalData`!
-            let embedDepthOnOutput = !portraitCustomEffects
+            // Round-5 fix: embed depth ONLY when the software Portrait stage did NOT already blur pixels
+            // AND geometry was unchanged (no HDR fusion / crop / upscale misalignment!).
+            let portraitStageDidRun = config.portrait.isEnabled && (depthCI != nil || personMask != nil)
+            let geometryChanged = (hdrFusedCI != nil) || cropNeedsSoftware || didUpscaleFront
+            let embedDepthOnOutput = !portraitStageDidRun && !geometryChanged
             guard let finalCG = renderer.renderToCGImage(finalCI),
                   var finalData = AGCaptureEngine.encodeImage(
                       finalCG,
@@ -598,7 +696,13 @@ public final class AppState: ObservableObject {
             var groupLbl: String? = hdrCountLabel.isEmpty ? nil : "Smart HDR\(hdrCountLabel)"
             if wantsStyles3 && outputFormat == .heif {
                 do {
-                    let patched = try styles3Bridge.unlockStyles3FromImage(finalCI, renderer: renderer, metadata: captured.metadata)
+                    // Prefer direct HEIC patching when depth was embedded so we don't re-render and strip depth!
+                    let patched: IGStyles3BridgeResult
+                    if embedDepthOnOutput, let direct = try? styles3Bridge.unlockStyles3(heicData: finalData, analyzePhoto: true, detectPeople: true, allowSDR: true) {
+                        patched = direct
+                    } else {
+                        patched = try styles3Bridge.unlockStyles3FromImage(finalCI, renderer: renderer, metadata: captured.metadata)
+                    }
                     finalData = patched.data
                     groupLbl = "Styles 3 (\(patched.modeLabel))"
                     s3Toast = " · S3"
@@ -673,17 +777,17 @@ public final class AppState: ObservableObject {
         } else {
             longExposureFrames.removeAll()
             longExposureStart = Date()
+            longExposureToken = UUID()
             longExposureProgress = 0.0
             isLongExposureActive = true
-            // Bug #2 fix: immediately enable live frame delivery even in Stock Off mode!
             syncSubsystemPowerStates()
             AGHaptics.detent()
             showToast("Stacking \(settings.longExposureMode.rawValue) (\(Int(settings.longExposureDurationSeconds))s)")
         }
     }
 
-    private func handleLongExposureFrame(_ image: CIImage) {
-        guard let start = longExposureStart else { return }
+    private func handleLongExposureFrame(_ image: CIImage, token: UUID) {
+        guard isLongExposureActive, longExposureToken == token, let start = longExposureStart else { return }
         if longExposureFrames.count < 24 {
             longExposureFrames.append(image)
         }
@@ -696,7 +800,10 @@ public final class AppState: ObservableObject {
     }
 
     private func finalizeLongExposure() {
+        guard isLongExposureActive else { return }
         isLongExposureActive = false
+        longExposureStart = nil
+        longExposureToken = nil
         syncSubsystemPowerStates()
         let frames = longExposureFrames
         longExposureFrames.removeAll()
@@ -736,16 +843,16 @@ public final class AppState: ObservableObject {
             astroFramesCount = 0
             astroProgress = 0.0
             astroStart = Date()
+            astroToken = UUID()
             isAstroCapturing = true
-            // Bug #2 fix: immediately enable live frame delivery even in Stock Off mode!
             syncSubsystemPowerStates()
             AGHaptics.detent()
             showToast("Astrophotography stacking (\(Int(settings.astroMaxSeconds))s)")
         }
     }
 
-    private func handleAstroFrame(_ image: CIImage) {
-        guard let start = astroStart else { return }
+    private func handleAstroFrame(_ image: CIImage, token: UUID) {
+        guard isAstroCapturing, astroToken == token, let start = astroStart else { return }
         if astroFrames.count < 36 {
             astroFrames.append(image)
             astroFramesCount = astroFrames.count
@@ -759,7 +866,10 @@ public final class AppState: ObservableObject {
     }
 
     private func finalizeAstroCapture() {
+        guard isAstroCapturing else { return }
         isAstroCapturing = false
+        astroStart = nil
+        astroToken = nil
         syncSubsystemPowerStates()
         let frames = astroFrames
         astroFrames.removeAll()
@@ -834,6 +944,7 @@ public final class AppState: ObservableObject {
     public func togglePanoramaCapture() {
         if isPanoramaCapturing {
             isPanoramaCapturing = false
+            withPipelineState { $0.pendingPanoCount = 0 }
             syncSubsystemPowerStates()
             let frames = panoramaFrames
             panoramaFrames.removeAll()
@@ -865,8 +976,8 @@ public final class AppState: ObservableObject {
             }
         } else {
             panoramaFrames.removeAll()
+            withPipelineState { $0.pendingPanoCount = 0 }
             isPanoramaCapturing = true
-            // Bug #2 fix: immediately enable live frame delivery so previewCIImage populates in Stock Off mode!
             syncSubsystemPowerStates()
             addPanoramaSampleFrame()
         }
@@ -874,7 +985,12 @@ public final class AppState: ObservableObject {
 
     public func addPanoramaSampleFrame() {
         guard isPanoramaCapturing else { return }
-        pendingPanoCapture = true
+        let total = panoramaFrames.count + withPipelineState { $0.pendingPanoCount }
+        guard total < Self.maxPanoramaFrames else {
+            showToast("Panorama max \(Self.maxPanoramaFrames) frames reached.")
+            return
+        }
+        withPipelineState { $0.pendingPanoCount += 1 }
     }
 
     // MARK: Video
@@ -896,14 +1012,16 @@ public final class AppState: ObservableObject {
                 showToast("Finishing previous recording…")
                 return
             }
+            // Round-5 fix: block recording when the selected resolution/FPS/profile is unavailable on this lens!
+            if let warn = camera.lastVideoFormatWarning {
+                showToast(warn)
+                AGHaptics.error()
+                return
+            }
             do {
-                var extURL: URL? = nil
-                if settings.recordToExternalStorage {
-                    if let path = settings.externalStoragePath {
-                        extURL = URL(fileURLWithPath: path)
-                    } else {
-                        showToast("No external folder selected; saving internally.")
-                    }
+                let extResult = settings.resolveExternalStorageURL()
+                if let warn = extResult.warning {
+                    showToast(warn)
                 }
                 let isPortrait = AGVideoEngine.isPortraitOrientation(
                     imageSize: camera.activePreviewImageSize,
@@ -915,12 +1033,10 @@ public final class AppState: ObservableObject {
                     codec: settings.videoCodec,
                     colorProfile: settings.videoColorProfile,
                     portrait: isPortrait,
-                    externalStorageDirectory: extURL
+                    externalStorageDirectory: extResult.url
                 )
                 syncSubsystemPowerStates()
-                if let warn = camera.lastVideoFormatWarning {
-                    showToast(warn)
-                } else if didPromote {
+                if didPromote {
                     showToast("HEVC Main10 used for 10-bit \(settings.videoColorProfile.rawValue)")
                 } else {
                     showToast("Recording \(settings.videoResolution.rawValue) \(settings.videoFPS)fps · \(settings.videoCodec.rawValue)")

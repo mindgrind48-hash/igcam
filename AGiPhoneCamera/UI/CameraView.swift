@@ -484,6 +484,7 @@ public struct CameraView: View {
                     ForEach(rearLenses) { lens in
                         let isSelected = camera.activeLens?.id == lens.id || (camera.activeLens == nil && lens.displayName == "1×")
                         Button {
+                            guard !appState.videoEngine.isRecording else { return }
                             camera.selectLens(lens)
                             if appState.selectedMode == .video {
                                 camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: settings.videoFPS, stabilizationEnabled: settings.videoStabilizationEnabled)
@@ -571,6 +572,7 @@ public struct CameraView: View {
                 Spacer()
 
                 Button {
+                    guard !appState.videoEngine.isRecording else { return }
                     camera.toggleFrontRearCamera()
                     if appState.selectedMode == .video {
                         camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: settings.videoFPS, stabilizationEnabled: settings.videoStabilizationEnabled)
@@ -613,7 +615,7 @@ public struct CameraView: View {
     private func draggableDrawerContainer(drawer: AGDrawerType, maxHeight: CGFloat) -> some View {
         let isTop = (settings.controlPanelPlacement == .top)
         let collapsed: CGFloat = 128
-        let half: CGFloat = min(270, maxHeight * 0.65)
+        let half: CGFloat = min(260, maxHeight * 0.65)
         let expanded: CGFloat = min(430, maxHeight)
         let liveHeight = AGMath.clamp(Double(drawerDetentHeight + drawerDragOffset), min: Double(collapsed - 10), max: Double(expanded + 20))
 

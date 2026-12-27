@@ -53,7 +53,7 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     @Published public private(set) var previewFPS: Double = 0.0
     @Published public private(set) var droppedFrames: Int = 0
     @Published public private(set) var lastFrameError: String? = nil
-    @Published public private(set) var availableVideoFPSOptions: [Int] = [24, 30, 60]
+    @Published public private(set) var availableVideoFPSOptions: [Int] = [24, 30, 60, 120]
     @Published public private(set) var lastVideoFormatWarning: String? = nil
 
     // Reticles (normalized 0...1 view coordinates)
@@ -289,7 +289,9 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             photoOutput.isLivePhotoCaptureEnabled = photoOutput.isLivePhotoCaptureSupported
             photoOutput.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliverySupported
             photoOutput.isPortraitEffectsMatteDeliveryEnabled = photoOutput.isPortraitEffectsMatteDeliverySupported
-            photoOutput.isAutoDeferredPhotoDeliveryEnabled = photoOutput.isAutoDeferredPhotoDeliverySupported
+            // Round-5 fix: keep deferred photo delivery OFF until didFinishCapturingDeferredPhotoProxy is implemented
+            // so Quality/48MP captures always deliver complete image data via didFinishProcessingPhoto.
+            photoOutput.isAutoDeferredPhotoDeliveryEnabled = false
             photoOutput.isResponsiveCaptureEnabled = photoOutput.isResponsiveCaptureSupported
             photoOutput.isFastCapturePrioritizationEnabled = photoOutput.isFastCapturePrioritizationSupported
             let mattes = photoOutput.availableSemanticSegmentationMatteTypes
@@ -300,7 +302,7 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
             photoOutput.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliverySupported
             photoOutput.isPortraitEffectsMatteDeliveryEnabled = photoOutput.isPortraitEffectsMatteDeliverySupported
-            photoOutput.isAutoDeferredPhotoDeliveryEnabled = photoOutput.isAutoDeferredPhotoDeliverySupported
+            photoOutput.isAutoDeferredPhotoDeliveryEnabled = false
             let mattes = photoOutput.availableSemanticSegmentationMatteTypes
             if !mattes.isEmpty {
                 photoOutput.enabledSemanticSegmentationMatteTypes = mattes
@@ -808,6 +810,42 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         }
     }
 
+    /// Restores the sensor's highest-resolution still-photo format when leaving Video mode.
+    public func restoreStillPhotoFormat() {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            self.session.beginConfiguration()
+            self.selectHighestResolutionPhotoFormatLocked(for: device)
+            let maxDim = AGCapabilityManager.maxPhotoDimensions(for: device)
+            if maxDim.width > 0 {
+                self.photoOutput.maxPhotoDimensions = maxDim
+            }
+            self.applyPreferredPixelFormat(prefer10Bit: false)
+            self.session.commitConfiguration()
+            self.publishDeviceMetadata(device)
+        }
+    }
+
+    public func setManualFocusAndWait(lensPosition: Float) async {
+        isManualFocusActive = true
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            sessionQueue.async { [weak self] in
+                defer { cont.resume() }
+                guard let self, let device = self.currentDevice,
+                      device.isFocusModeSupported(.locked) else { return }
+                let clamped = AGMath.clamp(lensPosition, min: 0.0, max: 1.0)
+                do {
+                    try device.lockForConfiguration()
+                    device.setFocusModeLocked(lensPosition: clamped)
+                    device.unlockForConfiguration()
+                    Task { @MainActor [weak self] in self?.currentLensPosition = clamped }
+                } catch {
+                    AGLogger.camera.error("Manual focus error: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
     public func setManualFocus(lensPosition: Float) {
         isManualFocusActive = true
         sessionQueue.async { [weak self] in
@@ -987,23 +1025,32 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             defer { self.session.commitConfiguration() }
 
             // Compute actually supported FPS values for this camera + resolution + color profile
+            // checking BOTH minFrameRate and maxFrameRate (so a 30-60fps format is NOT misreported as supporting 24fps!).
             let candidateFPS = [24, 30, 60, 120]
+            let matchesRange: (AVCaptureDevice.Format, Int) -> Bool = { fmt, target in
+                fmt.videoSupportedFrameRateRanges.contains {
+                    $0.minFrameRate <= Double(target) + 0.01 && $0.maxFrameRate >= Double(target) - 0.01
+                }
+            }
+            let matchesProfile: (AVCaptureDevice.Format) -> Bool = { fmt in
+                if profile == .appleLog2 {
+                    if #available(iOS 26.0, *) { return fmt.supportedColorSpaces.contains(.appleLog2) }
+                    return false
+                } else if profile == .appleLog {
+                    return fmt.supportedColorSpaces.contains(.appleLog)
+                } else if profile == .hdrHLG {
+                    return fmt.supportedColorSpaces.contains(.HLG_BT2020)
+                } else {
+                    let sub = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
+                    return sub == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+                           sub == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                }
+            }
             let supportedFPS = candidateFPS.filter { target in
                 device.formats.contains { fmt in
                     let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
                     guard Int(dims.width) >= resolution.width && Int(dims.height) >= resolution.height else { return false }
-                    let maxF = fmt.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 0
-                    guard maxF >= Double(target) else { return false }
-                    if profile == .appleLog2 {
-                        if #available(iOS 26.0, *) { return fmt.supportedColorSpaces.contains(.appleLog2) }
-                        return false
-                    } else if profile == .appleLog {
-                        return fmt.supportedColorSpaces.contains(.appleLog)
-                    } else if profile == .hdrHLG {
-                        return fmt.supportedColorSpaces.contains(.HLG_BT2020)
-                    } else {
-                        return CMFormatDescriptionGetMediaSubType(fmt.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                    }
+                    return matchesRange(fmt, target) && matchesProfile(fmt)
                 }
             }
 
@@ -1011,27 +1058,9 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             for fmt in device.formats {
                 let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
                 guard Int(dims.width) >= resolution.width && Int(dims.height) >= resolution.height else { continue }
-                let maxFPS = fmt.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 0
-                guard maxFPS >= Double(fps) else { continue }
-
-                if profile == .appleLog2 {
-                    if #available(iOS 26.0, *), fmt.supportedColorSpaces.contains(.appleLog2) {
-                        bestFormat = fmt
-                        break
-                    }
-                } else if profile == .appleLog, fmt.supportedColorSpaces.contains(.appleLog) {
-                    bestFormat = fmt
-                    break
-                } else if profile == .hdrHLG, fmt.supportedColorSpaces.contains(.HLG_BT2020) {
-                    bestFormat = fmt
-                    break
-                } else if profile == .sdr {
-                    let subType = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
-                    if subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
-                        bestFormat = fmt
-                        break
-                    }
-                }
+                guard matchesRange(fmt, fps) && matchesProfile(fmt) else { continue }
+                bestFormat = fmt
+                break
             }
 
             let warning: String?
@@ -1072,7 +1101,7 @@ public final class AGCameraEngine: NSObject, ObservableObject {
 
             let finalOptions = supportedFPS.isEmpty ? [24, 30] : supportedFPS
             Task { @MainActor [weak self] in
-                self?.availableVideoFPSOptions = finalOptions
+                self?.availableVideoFPSOptions = finalOptions.contains(fps) ? finalOptions : (finalOptions + [fps]).sorted()
                 self?.lastVideoFormatWarning = warning
             }
 

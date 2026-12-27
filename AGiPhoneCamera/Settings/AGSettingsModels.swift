@@ -15,6 +15,25 @@ public enum AGCameraMode: String, CaseIterable, Identifiable, Codable, Sendable 
     case video = "Video"
 
     public var id: String { rawValue }
+
+    /// Backward-compatible decoding for legacy saved presets that referenced removed `"Night"` or `"Pro"` modes.
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        switch raw {
+        case "Night":
+            self = .nightSight
+        case "Pro":
+            self = .photo
+        default:
+            guard let mode = AGCameraMode(rawValue: raw) else {
+                throw DecodingError.dataCorrupted(
+                    DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Unknown AGCameraMode: \(raw)")
+                )
+            }
+            self = mode
+        }
+    }
+
     public var systemImage: String {
         switch self {
         case .photo: return "camera"

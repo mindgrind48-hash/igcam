@@ -16,7 +16,7 @@ settings:
     ENABLE_BITCODE: NO
     CODE_SIGN_STYLE: Manual
     MARKETING_VERSION: "1.2.0"
-    CURRENT_PROJECT_VERSION: "3"
+    CURRENT_PROJECT_VERSION: "4"
     SUPPORTS_MACCATALYST: NO
     SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
     SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
@@ -54,7 +54,7 @@ targets:
         CFBundleDisplayName: "igcam"
         CFBundleName: "igcam"
         CFBundleShortVersionString: "1.2.0"
-        CFBundleVersion: "3"
+        CFBundleVersion: "4"
         UILaunchStoryboardName: LaunchScreen
         UIRequiresFullScreen: true
         UIStatusBarHidden: true

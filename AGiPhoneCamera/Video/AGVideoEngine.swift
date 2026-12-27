@@ -306,19 +306,18 @@ public final class AGVideoEngine: ObservableObject {
                 .transformed(by: CGAffineTransform(translationX: -ox, y: -oy))
 
             if bypassColor {
-                // Keep raw Apple Log / Log 2 code values untouched and propagate hardware attachments verbatim
-                self.ciContext.render(cropped, to: dest, bounds: outBounds, colorSpace: nil)
+                // Propagate hardware color/log attachments BEFORE Core Image renders to YUV
+                // (never write a hand-typed "AppleLog2" string — rely on real hardware attachments!).
                 CVBufferPropagateAttachments(pixelBuffer, dest)
-                if CVBufferCopyAttachment(dest, kCVImageBufferLogTransferFunctionKey, nil) == nil {
-                    let logVal: CFString = (self.activeColorProfile == .appleLog2)
-                        ? ("AppleLog2" as CFString)
-                        : kCVImageBufferLogTransferFunction_AppleLog
-                    CVBufferSetAttachment(dest, kCVImageBufferLogTransferFunctionKey, logVal, .shouldPropagate)
+                if self.activeColorProfile == .appleLog,
+                   CVBufferCopyAttachment(dest, kCVImageBufferLogTransferFunctionKey, nil) == nil {
+                    CVBufferSetAttachment(dest, kCVImageBufferLogTransferFunctionKey, kCVImageBufferLogTransferFunction_AppleLog, .shouldPropagate)
                 }
+                self.ciContext.render(cropped, to: dest, bounds: outBounds, colorSpace: nil)
             } else {
+                CVBufferPropagateAttachments(pixelBuffer, dest)
                 let cs = self.targetColorSpace ?? CGColorSpaceCreateDeviceRGB()
                 self.ciContext.render(cropped, to: dest, bounds: outBounds, colorSpace: cs)
-                CVBufferPropagateAttachments(pixelBuffer, dest)
             }
             adaptor.append(dest, withPresentationTime: presentationTime)
         }
@@ -381,8 +380,9 @@ public final class AGVideoEngine: ObservableObject {
                 .transformed(by: CGAffineTransform(translationX: -ox, y: -oy))
 
             let bypassColor = Self.shouldBypassColorConversion(for: self.activeColorProfile)
-            self.ciContext.render(cropped, to: dest, bounds: outBounds, colorSpace: bypassColor ? nil : (self.targetColorSpace ?? CGColorSpaceCreateDeviceRGB()))
+            // Propagate hardware color/log attachments BEFORE Core Image renders to the pooled YUV buffer
             CVBufferPropagateAttachments(sourceBuffer, dest)
+            self.ciContext.render(cropped, to: dest, bounds: outBounds, colorSpace: bypassColor ? nil : (self.targetColorSpace ?? CGColorSpaceCreateDeviceRGB()))
             adaptor.append(dest, withPresentationTime: presentationTime)
         }
         submissionLock.unlock()
