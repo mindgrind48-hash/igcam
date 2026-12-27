@@ -20,7 +20,9 @@ public final class AGPanoramaEngine: @unchecked Sendable {
     private let renderer: AGMetalRenderer
 
     // Working-buffer byte limits for source RGBA frames + final RGBA8 output.
-    // Note: row-wise accumulators add ~canvasWidth * 16 bytes (~256 KB max);
+    // Source frames are released immediately before CGImage creation, and the output uses
+    // zero-copy NSData(bytesNoCopy:freeWhenDone:) -> CGDataProvider(data:) to avoid a duplicate
+    // output-sized copy. Note: row-wise accumulators add ~canvasWidth * 16 bytes (~256 KB max);
     // Vision registration & Core Graphics decoding add separate transient memory on top.
     private static let maxCanvasPixels = 24_000_000
     private static let maxCanvasDimension = 16_384
@@ -129,13 +131,17 @@ public final class AGPanoramaEngine: @unchecked Sendable {
 
         // If the projected canvas exceeds 24 MP or maxCanvasDimension, uniformly scale all frames & offsets
         // so valid 11–12 frame panoramas still stitch cleanly inside the safe memory budget!
-        let (finalFrames, finalOffsets) = Self.fitToCanvasBudgetIfNeeded(frames: renderedFrames, offsets: offsets)
+        var (finalFrames, finalOffsets) = Self.fitToCanvasBudgetIfNeeded(frames: renderedFrames, offsets: offsets)
         renderedFrames.removeAll(keepingCapacity: false)
         prevFrameBuf = ([], 0, 0)
-        let stitched = Self.stitchRGBA8Frames(finalFrames, offsets: finalOffsets, gains: gains)
-        guard stitched.width > 0,
+        let stitchedFrameCount = finalFrames.count
+        let stitchedResult = Self.stitchToRGBA8Data(finalFrames, offsets: finalOffsets, gains: gains)
+        // Release all source frames (up to 160 MB) BEFORE wrapping the output buffer in CGImage.
+        finalFrames.removeAll(keepingCapacity: false)
+        guard let stitched = stitchedResult,
+              stitched.width > 0,
               stitched.height > 0,
-              let provider = CGDataProvider(data: Data(stitched.bytes) as CFData),
+              let provider = CGDataProvider(data: stitched.data as CFData),
               let cgImage = CGImage(
                 width: stitched.width,
                 height: stitched.height,
@@ -154,7 +160,7 @@ public final class AGPanoramaEngine: @unchecked Sendable {
 
         return AGPanoramaResult(
             image: CIImage(cgImage: cgImage),
-            frameCount: finalFrames.count,
+            frameCount: stitchedFrameCount,
             width: stitched.width,
             height: stitched.height
         )
@@ -279,21 +285,25 @@ public final class AGPanoramaEngine: @unchecked Sendable {
         return !byteOverflow && frame.bytes.count >= byteCount
     }
 
-    /// Memory-bounded row-by-row feathered panorama compositor with optional per-frame exposure gains.
-    /// Keeps only the final RGBA8 image canvas-sized; the four Float accumulators are one row wide.
-    /// Both source frames and the output canvas enforce strict overflow-checked byte limits.
-    public static func stitchRGBA8Frames(
+    private struct PanoramaLayout {
+        let canvasWidth: Int
+        let canvasHeight: Int
+        let outputByteCount: Int
+        let originX: [Int]
+        let originY: [Int]
+    }
+
+    private static func preparePanoramaLayout(
         _ frames: [(bytes: [UInt8], width: Int, height: Int)],
-        offsets: [CGPoint],
-        gains: [Float]? = nil
-    ) -> (bytes: [UInt8], width: Int, height: Int) {
-        guard frames.count >= 2, frames.count == offsets.count else { return ([], 0, 0) }
+        offsets: [CGPoint]
+    ) -> PanoramaLayout? {
+        guard frames.count >= 2, frames.count == offsets.count else { return nil }
 
         var sourceByteCount = 0
         for frame in frames {
-            guard isValidRGBAFrame(frame) else { return ([], 0, 0) }
+            guard isValidRGBAFrame(frame) else { return nil }
             let (nextTotal, overflow) = sourceByteCount.addingReportingOverflow(frame.bytes.count)
-            guard !overflow, nextTotal <= maxSourceBytes else { return ([], 0, 0) }
+            guard !overflow, nextTotal <= maxSourceBytes else { return nil }
             sourceByteCount = nextTotal
         }
 
@@ -305,7 +315,7 @@ public final class AGPanoramaEngine: @unchecked Sendable {
         for (index, frame) in frames.enumerated() {
             let x = Double(offsets[index].x)
             let y = Double(offsets[index].y)
-            guard x.isFinite, y.isFinite else { return ([], 0, 0) }
+            guard x.isFinite, y.isFinite else { return nil }
             minX = min(minX, x)
             minY = min(minY, y)
             maxX = max(maxX, x + Double(frame.width))
@@ -320,17 +330,17 @@ public final class AGPanoramaEngine: @unchecked Sendable {
               heightValue >= 1,
               widthValue <= Double(maxCanvasDimension),
               heightValue <= Double(maxCanvasDimension) else {
-            return ([], 0, 0)
+            return nil
         }
 
         let canvasWidth = Int(widthValue)
         let canvasHeight = Int(heightValue)
         let (canvasPixels, pixelOverflow) = canvasWidth.multipliedReportingOverflow(by: canvasHeight)
-        guard !pixelOverflow, canvasPixels <= maxCanvasPixels else { return ([], 0, 0) }
+        guard !pixelOverflow, canvasPixels <= maxCanvasPixels else { return nil }
         let (outputByteCount, outputOverflow) = canvasPixels.multipliedReportingOverflow(by: 4)
-        guard !outputOverflow, outputByteCount <= maxOutputBytes else { return ([], 0, 0) }
+        guard !outputOverflow, outputByteCount <= maxOutputBytes else { return nil }
         let (combinedBytes, combinedOverflow) = sourceByteCount.addingReportingOverflow(outputByteCount)
-        guard !combinedOverflow, combinedBytes <= maxCombinedImageBytes else { return ([], 0, 0) }
+        guard !combinedOverflow, combinedBytes <= maxCombinedImageBytes else { return nil }
 
         var originX: [Int] = []
         var originY: [Int] = []
@@ -343,13 +353,29 @@ public final class AGPanoramaEngine: @unchecked Sendable {
                   ox >= 0, oy >= 0,
                   ox <= Double(maxCanvasDimension),
                   oy <= Double(maxCanvasDimension) else {
-                return ([], 0, 0)
+                return nil
             }
             originX.append(Int(ox))
             originY.append(Int(oy))
         }
 
-        var output = [UInt8](repeating: 255, count: outputByteCount)
+        return PanoramaLayout(
+            canvasWidth: canvasWidth,
+            canvasHeight: canvasHeight,
+            outputByteCount: outputByteCount,
+            originX: originX,
+            originY: originY
+        )
+    }
+
+    private static func composeRowByRow(
+        frames: [(bytes: [UInt8], width: Int, height: Int)],
+        layout: PanoramaLayout,
+        gains: [Float]?,
+        into output: UnsafeMutablePointer<UInt8>
+    ) {
+        let canvasWidth = layout.canvasWidth
+        let canvasHeight = layout.canvasHeight
         var accumR = [Float](repeating: 0, count: canvasWidth)
         var accumG = [Float](repeating: 0, count: canvasWidth)
         var accumB = [Float](repeating: 0, count: canvasWidth)
@@ -365,7 +391,7 @@ public final class AGPanoramaEngine: @unchecked Sendable {
 
             for frameIndex in frames.indices {
                 let frame = frames[frameIndex]
-                let sourceY = canvasY - originY[frameIndex]
+                let sourceY = canvasY - layout.originY[frameIndex]
                 guard sourceY >= 0, sourceY < frame.height else { continue }
 
                 let gain: Float
@@ -374,7 +400,7 @@ public final class AGPanoramaEngine: @unchecked Sendable {
                 } else {
                     gain = 1.0
                 }
-                let xOrigin = originX[frameIndex]
+                let xOrigin = layout.originX[frameIndex]
                 let halfWidth = max(Float(1.0), Float(frame.width) * 0.5)
                 let sourceRowOffset = sourceY * frame.width * 4
 
@@ -406,10 +432,45 @@ public final class AGPanoramaEngine: @unchecked Sendable {
                     output[outputOffset + 1] = 0
                     output[outputOffset + 2] = 0
                 }
+                output[outputOffset + 3] = 255
             }
         }
+    }
 
-        return (output, canvasWidth, canvasHeight)
+    /// Zero-copy output allocation for `CGDataProvider`: allocates one `malloc` buffer
+    /// and transfers ownership directly to `NSData` without duplicating up to 96 MB.
+    private static func stitchToRGBA8Data(
+        _ frames: [(bytes: [UInt8], width: Int, height: Int)],
+        offsets: [CGPoint],
+        gains: [Float]? = nil
+    ) -> (data: NSData, width: Int, height: Int)? {
+        guard let layout = preparePanoramaLayout(frames, offsets: offsets),
+              let rawPtr = malloc(layout.outputByteCount) else { return nil }
+        composeRowByRow(
+            frames: frames,
+            layout: layout,
+            gains: gains,
+            into: rawPtr.assumingMemoryBound(to: UInt8.self)
+        )
+        let nsData = NSData(bytesNoCopy: rawPtr, length: layout.outputByteCount, freeWhenDone: true)
+        return (nsData, layout.canvasWidth, layout.canvasHeight)
+    }
+
+    /// Memory-bounded row-by-row feathered panorama compositor with optional per-frame exposure gains.
+    /// Keeps only the final RGBA8 image canvas-sized; the four Float accumulators are one row wide.
+    /// Both source frames and the output canvas enforce strict overflow-checked byte limits.
+    public static func stitchRGBA8Frames(
+        _ frames: [(bytes: [UInt8], width: Int, height: Int)],
+        offsets: [CGPoint],
+        gains: [Float]? = nil
+    ) -> (bytes: [UInt8], width: Int, height: Int) {
+        guard let layout = preparePanoramaLayout(frames, offsets: offsets) else { return ([], 0, 0) }
+        var output = [UInt8](repeating: 255, count: layout.outputByteCount)
+        output.withUnsafeMutableBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            composeRowByRow(frames: frames, layout: layout, gains: gains, into: base)
+        }
+        return (output, layout.canvasWidth, layout.canvasHeight)
     }
 
     // MARK: Focus Stacking (Laplacian Sharpness Map Fusion)

@@ -428,7 +428,7 @@ public final class AGVideoEngine: ObservableObject {
         backpressure.snapshot()
     }
 
-    private func reportWriterFailureIfNeeded(writer: AVAssetWriter, fallback: String) {
+    nonisolated private func reportWriterFailureIfNeeded(writer: AVAssetWriter, fallback: String) {
         guard writer.status == .failed || writer.status == .cancelled else { return }
         guard gate.markFailureReportedOnce() else { return }
         let msg = writer.error?.localizedDescription ?? fallback

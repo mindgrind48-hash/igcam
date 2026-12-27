@@ -953,4 +953,74 @@ final class IGCamTests: XCTestCase {
         let r2020 = AGMonitoringAnalyzer.rgbFromYCbCr(luminance: 0.5, cb: -0.1, cr: 0.25, matrix: .bt2020)
         XCTAssertNotEqual(r709.red, r2020.red)
     }
+
+    @MainActor
+    func testVaultUpdateRecipeRollsBackAndDeleteKeepsFilesWhenIndexCommitFails() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("IGCamVaultTx-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let lib = AGPhotoLibraryEngine(directory: tempRoot)
+        let originalBytes = Data([10, 20, 30, 40])
+        let initialRecipe = AGRenderConfiguration.stockDefault
+        let saved = try await lib.saveCapture(
+            renderedData: originalBytes,
+            originalData: originalBytes,
+            rawData: nil,
+            format: .jpeg,
+            livePhotoMovieURL: nil,
+            lensLabel: "1×",
+            metadata: nil,
+            recipe: initialRecipe,
+            saveToSystemPhotos: false
+        )
+        let renderedURL = lib.urlForRendered(saved)
+        let originalURL = lib.urlForOriginal(saved)
+        let sidecarURL = tempRoot.appendingPathComponent("\(saved.id.uuidString).agrecipe.json")
+        let initialSidecar = try Data(contentsOf: sidecarURL)
+
+        // Replace vault_index.json with a directory so subsequent atomic index commits fail deterministically
+        let indexURL = tempRoot.appendingPathComponent("vault_index.json")
+        try FileManager.default.removeItem(at: indexURL)
+        try FileManager.default.createDirectory(at: indexURL, withIntermediateDirectories: true)
+
+        var modifiedRecipe = initialRecipe
+        modifiedRecipe.grading.exposureEV = 1.5
+        let modifiedBytes = Data([99, 88, 77, 66])
+        do {
+            try lib.updateRecipe(id: saved.id, recipe: modifiedRecipe, updatedRenderedData: modifiedBytes)
+            XCTFail("Expected updateRecipe to throw when vault_index.json cannot be written")
+        } catch {
+            XCTAssertNotNil(lib.lastSaveError)
+        }
+        // Rendered image, recipe sidecar, and in-memory recipe must ALL be rolled back cleanly
+        XCTAssertEqual(try Data(contentsOf: renderedURL), originalBytes)
+        XCTAssertEqual(try Data(contentsOf: sidecarURL), initialSidecar)
+        XCTAssertEqual(lib.items.first?.recipe, initialRecipe)
+
+        // deleteItem must fail before deleting ANY files when index commit fails
+        do {
+            try lib.deleteItem(id: saved.id)
+            XCTFail("Expected deleteItem to throw when vault_index.json cannot be written")
+        } catch {
+            XCTAssertNotNil(lib.lastSaveError)
+        }
+        XCTAssertEqual(lib.items.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: renderedURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: originalURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sidecarURL.path))
+
+        // Once index becomes writable again, updateRecipe and deleteItem both succeed atomically
+        try FileManager.default.removeItem(at: indexURL)
+        let updated = try lib.updateRecipe(id: saved.id, recipe: modifiedRecipe, updatedRenderedData: modifiedBytes)
+        XCTAssertEqual(updated.recipe.grading.exposureEV, 1.5, accuracy: 0.001)
+        XCTAssertEqual(try Data(contentsOf: renderedURL), modifiedBytes)
+
+        try lib.deleteItem(id: saved.id)
+        XCTAssertTrue(lib.items.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: renderedURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: originalURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sidecarURL.path))
+    }
 }

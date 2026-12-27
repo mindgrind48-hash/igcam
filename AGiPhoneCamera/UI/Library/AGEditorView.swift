@@ -97,7 +97,10 @@ public struct AGEditorView: View {
                     }
 
                     Button {
-                        appState.library.toggleFavorite(id: item.id)
+                        if !appState.library.toggleFavorite(id: item.id) {
+                            statusMessage = appState.library.lastSaveError ?? "Could not update favorite status."
+                            AGHaptics.error()
+                        }
                     } label: {
                         let isFav = appState.library.items.first(where: { $0.id == item.id })?.isFavorite ?? item.isFavorite
                         Image(systemName: isFav ? "heart.fill" : "heart")
@@ -366,9 +369,14 @@ public struct AGEditorView: View {
                     statusMessage = "Failed to render edit."
                     return
                 }
-                appState.library.updateRecipe(id: itemID, recipe: currentRecipe, updatedRenderedData: data)
-                statusMessage = "Saved non-destructive edit (original preserved)."
-                AGHaptics.success()
+                do {
+                    try appState.library.updateRecipe(id: itemID, recipe: currentRecipe, updatedRenderedData: data)
+                    statusMessage = "Saved non-destructive edit (original preserved)."
+                    AGHaptics.success()
+                } catch {
+                    statusMessage = "Edit save failed: \(error.localizedDescription)"
+                    AGHaptics.error()
+                }
             }
         }
     }

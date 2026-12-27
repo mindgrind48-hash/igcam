@@ -181,8 +181,11 @@ public final class AGPhotoLibraryEngine: ObservableObject {
                 do {
                     try persistIndexStrict()
                 } catch {
-                    items[index].photoKitLocalIdentifier = nil
-                    AGLogger.library.error("Could not persist PhotoKit identifier for \(fileName): \(error.localizedDescription)")
+                    // Keep `photoKitLocalIdentifier` in memory because the asset IS in Apple Photos.
+                    // Clearing it would cause callers to falsely report Photos export failure.
+                    let msg = "Saved to Photos and igcam vault, but could not persist Photos link in the index: \(error.localizedDescription)"
+                    lastSaveError = msg
+                    AGLogger.library.error("\(msg) (\(fileName))")
                 }
             }
         }
@@ -254,56 +257,185 @@ public final class AGPhotoLibraryEngine: ObservableObject {
         return UIImage(cgImage: cgImage)
     }
 
-    public func updateRating(id: UUID, rating: Int) {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+    @discardableResult
+    public func updateRating(id: UUID, rating: Int) -> Bool {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return false }
+        let previous = items[index].rating
         items[index].rating = AGMath.clamp(rating, min: 0, max: 5)
-        persistIndex()
+        do {
+            try persistIndexStrict()
+            lastSaveError = nil
+            return true
+        } catch {
+            items[index].rating = previous
+            lastSaveError = "Could not save rating: \(error.localizedDescription)"
+            AGLogger.library.error("Failed persisting rating for \(id): \(error.localizedDescription)")
+            return false
+        }
     }
 
-    public func toggleFavorite(id: UUID) {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+    @discardableResult
+    public func toggleFavorite(id: UUID) -> Bool {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return false }
+        let previous = items[index].isFavorite
         items[index].isFavorite.toggle()
-        persistIndex()
+        do {
+            try persistIndexStrict()
+            lastSaveError = nil
+            return true
+        } catch {
+            items[index].isFavorite = previous
+            lastSaveError = "Could not save favorite status: \(error.localizedDescription)"
+            AGLogger.library.error("Failed persisting favorite for \(id): \(error.localizedDescription)")
+            return false
+        }
     }
 
-    public func updateRecipe(id: UUID, recipe: AGRenderConfiguration, updatedRenderedData: Data?) {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
-        if let updatedRenderedData {
-            do {
-                try updatedRenderedData.write(to: urlForRendered(items[index]), options: .atomic)
-            } catch {
-                AGLogger.library.error("Failed updating rendered image: \(error.localizedDescription)")
-                return
+    /// Transactionally updates the rendered image (optional), recipe sidecar, and vault index.
+    /// Rolls back all modified files and in-memory state if any write or index commit fails.
+    @discardableResult
+    public func updateRecipe(id: UUID, recipe: AGRenderConfiguration, updatedRenderedData: Data?) throws -> AGVaultItem {
+        guard let index = items.firstIndex(where: { $0.id == id }) else {
+            let err = Self.vaultError("The vault item could not be found.")
+            lastSaveError = err.localizedDescription
+            throw err
+        }
+        if let updatedRenderedData, updatedRenderedData.isEmpty {
+            let err = Self.vaultError("The updated image data is empty.")
+            lastSaveError = err.localizedDescription
+            throw err
+        }
+
+        let sidecarData: Data
+        do {
+            sidecarData = try JSONEncoder().encode(recipe)
+        } catch {
+            let err = Self.vaultError("Could not encode updated recipe: \(error.localizedDescription)")
+            lastSaveError = err.localizedDescription
+            throw err
+        }
+
+        let renderedURL = urlForRendered(items[index])
+        let sidecarURL = vaultDirectory.appendingPathComponent("\(id.uuidString).agrecipe.json")
+        let fm = FileManager.default
+
+        var renderedExisted = false
+        var previousRenderedData: Data?
+        if updatedRenderedData != nil {
+            renderedExisted = fm.fileExists(atPath: renderedURL.path)
+            if renderedExisted {
+                do {
+                    previousRenderedData = try Data(contentsOf: renderedURL)
+                } catch {
+                    let err = Self.vaultError("Could not back up existing rendered image before editing: \(error.localizedDescription)")
+                    lastSaveError = err.localizedDescription
+                    throw err
+                }
             }
         }
-        do {
-            let sidecar = try JSONEncoder().encode(recipe)
-            try sidecar.write(
-                to: vaultDirectory.appendingPathComponent("\(id.uuidString).agrecipe.json"),
-                options: .atomic
-            )
-        } catch {
-            AGLogger.library.error("Failed updating recipe sidecar: \(error.localizedDescription)")
-            return
+
+        let sidecarExisted = fm.fileExists(atPath: sidecarURL.path)
+        var previousSidecarData: Data?
+        if sidecarExisted {
+            do {
+                previousSidecarData = try Data(contentsOf: sidecarURL)
+            } catch {
+                let err = Self.vaultError("Could not back up existing edit recipe before editing: \(error.localizedDescription)")
+                lastSaveError = err.localizedDescription
+                throw err
+            }
         }
-        let previous = items[index].recipe
+
+        func rollbackFiles(wroteRendered: Bool, wroteSidecar: Bool) {
+            if wroteRendered {
+                if renderedExisted, let previousRenderedData {
+                    do {
+                        try previousRenderedData.write(to: renderedURL, options: .atomic)
+                    } catch {
+                        AGLogger.library.error("CRITICAL: Failed rolling back rendered image \(renderedURL.lastPathComponent): \(error.localizedDescription)")
+                    }
+                } else {
+                    try? fm.removeItem(at: renderedURL)
+                }
+            }
+            if wroteSidecar {
+                if sidecarExisted, let previousSidecarData {
+                    do {
+                        try previousSidecarData.write(to: sidecarURL, options: .atomic)
+                    } catch {
+                        AGLogger.library.error("CRITICAL: Failed rolling back recipe sidecar \(sidecarURL.lastPathComponent): \(error.localizedDescription)")
+                    }
+                } else {
+                    try? fm.removeItem(at: sidecarURL)
+                }
+            }
+        }
+
+        var wroteRendered = false
+        var wroteSidecar = false
+        do {
+            if let updatedRenderedData {
+                try updatedRenderedData.write(to: renderedURL, options: .atomic)
+                wroteRendered = true
+            }
+            try sidecarData.write(to: sidecarURL, options: .atomic)
+            wroteSidecar = true
+        } catch {
+            rollbackFiles(wroteRendered: wroteRendered, wroteSidecar: wroteSidecar)
+            let err = Self.vaultError("Could not write edited files to vault: \(error.localizedDescription)")
+            lastSaveError = err.localizedDescription
+            AGLogger.library.error("Failed updating vault edit files for \(id): \(error.localizedDescription)")
+            throw err
+        }
+
+        let previousItem = items[index]
         items[index].recipe = recipe
         do {
             try persistIndexStrict()
+            lastSaveError = nil
+            return items[index]
         } catch {
-            items[index].recipe = previous
-            AGLogger.library.error("Failed persisting updated recipe index: \(error.localizedDescription)")
+            items[index] = previousItem
+            rollbackFiles(wroteRendered: wroteRendered, wroteSidecar: wroteSidecar)
+            let err = Self.vaultError("Could not commit updated edit to vault index: \(error.localizedDescription)")
+            lastSaveError = err.localizedDescription
+            AGLogger.library.error("Failed committing updated recipe index for \(id): \(error.localizedDescription)")
+            throw err
         }
     }
 
-    public func deleteItem(id: UUID) {
+    /// Index-first transactional deletion: removes the item from `vault_index.json` BEFORE deleting
+    /// files on disk so a failed index write can never leave dangling entries referencing deleted photos.
+    public func deleteItem(id: UUID) throws {
         guard let item = items.first(where: { $0.id == id }) else { return }
-        try? FileManager.default.removeItem(at: urlForRendered(item))
-        try? FileManager.default.removeItem(at: urlForOriginal(item))
-        try? FileManager.default.removeItem(at: vaultDirectory.appendingPathComponent("\(id.uuidString).agrecipe.json"))
-        if let rawURL = urlForRAW(item) { try? FileManager.default.removeItem(at: rawURL) }
+        let previousItems = items
         items.removeAll { $0.id == id }
-        persistIndex()
+        do {
+            try persistIndexStrict()
+        } catch {
+            items = previousItems
+            let err = Self.vaultError("Could not update vault index before deleting photo: \(error.localizedDescription)")
+            lastSaveError = err.localizedDescription
+            AGLogger.library.error("Aborted vault delete for \(id): \(error.localizedDescription)")
+            throw err
+        }
+        lastSaveError = nil
+
+        var urls: [URL] = [
+            urlForRendered(item),
+            urlForOriginal(item),
+            vaultDirectory.appendingPathComponent("\(id.uuidString).agrecipe.json")
+        ]
+        if let rawURL = urlForRAW(item) { urls.append(rawURL) }
+        for url in urls {
+            do {
+                if FileManager.default.fileExists(atPath: url.path) {
+                    try FileManager.default.removeItem(at: url)
+                }
+            } catch {
+                AGLogger.library.error("Vault index updated, but leftover file removal failed for \(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
     }
 
     public func filteredItems(searchText: String, favoritesOnly: Bool, rawOnly: Bool, minRating: Int) -> [AGVaultItem] {
@@ -365,14 +497,6 @@ public final class AGPhotoLibraryEngine: ObservableObject {
     private func persistIndexStrict() throws {
         let data = try JSONEncoder().encode(items)
         try data.write(to: indexURL, options: .atomic)
-    }
-
-    private func persistIndex() {
-        do {
-            try persistIndexStrict()
-        } catch {
-            AGLogger.library.error("Failed persisting vault index: \(error.localizedDescription)")
-        }
     }
 
     private static func removeFiles(_ urls: [URL]) {

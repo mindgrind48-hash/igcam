@@ -36,6 +36,20 @@ public enum IGCaptureOperation: String, Equatable, Sendable {
 /// Lock-protected per-session accounting for Panorama renders.
 /// Every session gets a unique `UUID` entry so late renders completing from a stopped session
 /// can NEVER decrement a newer session's counters or append frames to it.
+private final class IGContinuationWakeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    private let cont: CheckedContinuation<Void, Never>
+    init(_ cont: CheckedContinuation<Void, Never>) { self.cont = cont }
+    func wake() {
+        lock.lock()
+        guard !done else { lock.unlock(); return }
+        done = true
+        lock.unlock()
+        cont.resume()
+    }
+}
+
 public final class IGPanoramaSessionTracker: @unchecked Sendable {
     public struct SessionSnapshot: Equatable, Sendable {
         public let sessionID: UUID
@@ -190,20 +204,7 @@ public final class IGPanoramaSessionTracker: @unchecked Sendable {
 
         if shouldWait {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                final class WakeOnce: @unchecked Sendable {
-                    private let lock = NSLock()
-                    private var done = false
-                    private let cont: CheckedContinuation<Void, Never>
-                    init(_ cont: CheckedContinuation<Void, Never>) { self.cont = cont }
-                    func wake() {
-                        lock.lock()
-                        guard !done else { lock.unlock(); return }
-                        done = true
-                        lock.unlock()
-                        cont.resume()
-                    }
-                }
-                let gate = WakeOnce(cont)
+                let gate = IGContinuationWakeOnce(cont)
                 let wakeImmediately: Bool
                 lock.lock()
                 if var st = sessions[sessionID], !st.isFinalized, st.inFlight > 0 {
