@@ -15,7 +15,7 @@ jobs:
       - name: Checkout pinned Round 7 Intel source
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ae2972b7b0a952d6decfe1f54163963de379e121
 
       - name: Assemble complete text source bundle
         shell: bash
