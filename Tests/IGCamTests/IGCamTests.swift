@@ -605,6 +605,12 @@ final class IGCamTests: XCTestCase {
         let rOff = mgr.resolve(enabled: false, bookmarkData: bmA, fallbackPath: nil)
         XCTAssertNil(rOff.url)
         XCTAssertNil(rOff.warning)
+
+        // Unbookmarked path outside app sandbox MUST be rejected cleanly!
+        let rNoBM = mgr.resolve(enabled: true, bookmarkData: nil, fallbackPath: "/Volumes/ExternalSSD/igcam")
+        XCTAssertNil(rNoBM.url)
+        XCTAssertFalse(rNoBM.usedExternal)
+        XCTAssertTrue(rNoBM.warning?.lowercased().contains("bookmark") == true)
     }
 
     @MainActor
@@ -614,6 +620,9 @@ final class IGCamTests: XCTestCase {
         XCTAssertTrue(state.isCameraViewVisible)
         state.onCameraViewDisappear()
         XCTAssertFalse(state.isCameraViewVisible)
+        XCTAssertEqual(state.activeCaptureOperation, .idle)
+        // Calling interruption finalization when idle or pending safely restores .idle
+        state.finalizeActiveCaptureForInterruption(reason: "test interruption")
         XCTAssertEqual(state.activeCaptureOperation, .idle)
     }
 }

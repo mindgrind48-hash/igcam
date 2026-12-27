@@ -283,12 +283,14 @@ public final class IGExternalStorageAccess {
     public typealias StartAccess = (URL) -> Bool
     public typealias StopAccess = (URL) -> Void
     public typealias CheckWritable = (URL) -> Bool
+    public typealias CheckInsideSandbox = (URL) -> Bool
 
     private let resolveBookmark: ResolveBookmark
     private let createBookmark: CreateBookmark
     private let startAccess: StartAccess
     private let stopAccess: StopAccess
     private let isWritable: CheckWritable
+    private let isInsideSandbox: CheckInsideSandbox
     private var activeURL: URL? = nil
     private var activeRequiresStop: Bool = false
 
@@ -311,6 +313,12 @@ public final class IGExternalStorageAccess {
         },
         isWritable: @escaping CheckWritable = { url in
             FileManager.default.isWritableFile(atPath: url.path)
+        },
+        isInsideSandbox: @escaping CheckInsideSandbox = { url in
+            var home = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.path
+            while home.count > 1 && home.hasSuffix("/") { home.removeLast() }
+            let target = url.standardizedFileURL.path
+            return target == home || target.hasPrefix(home + "/")
         }
     ) {
         self.resolveBookmark = resolveBookmark
@@ -318,6 +326,7 @@ public final class IGExternalStorageAccess {
         self.startAccess = startAccess
         self.stopAccess = stopAccess
         self.isWritable = isWritable
+        self.isInsideSandbox = isInsideSandbox
     }
 
     deinit {
@@ -413,13 +422,15 @@ public final class IGExternalStorageAccess {
 
         if let path = fallbackPath {
             let url = URL(fileURLWithPath: path)
-            if isWritable(url) {
+            // Never accept an unbookmarked path outside the app sandbox without acquiring security-scoped access!
+            if isInsideSandbox(url), isWritable(url) {
                 return IGExternalStorageResolution(url: url, refreshedBookmark: nil, warning: nil, usedExternal: true)
             }
+            releaseAccess()
             return IGExternalStorageResolution(
                 url: nil,
                 refreshedBookmark: nil,
-                warning: "Saved external folder is unavailable; re-select folder. Saving internally.",
+                warning: "Saved external folder lacks a security-scoped bookmark; please re-select it. Saving internally.",
                 usedExternal: false
             )
         }

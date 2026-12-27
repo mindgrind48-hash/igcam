@@ -924,17 +924,18 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         }
     }
 
-    /// Moves the physical focus actuator and genuinely awaits `setFocusModeLocked`'s completion handler
-    /// (with a safe 1.0s timeout fallback so cancelled/simulator calls never deadlock).
-    public func setManualFocusAndWait(lensPosition: Float) async {
+    /// Moves the physical focus actuator and genuinely awaits `setFocusModeLocked`'s completion handler.
+    /// Returns `true` ONLY when hardware confirmed arrival; returns `false` on timeout or error (never lies!).
+    @discardableResult
+    public func setManualFocusAndWait(lensPosition: Float) async -> Bool {
         isManualFocusActive = true
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+        return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             final class ResumeGate: @unchecked Sendable {
                 private let lock = NSLock()
                 private var resumed = false
-                private let cont: CheckedContinuation<Void, Never>
-                init(_ cont: CheckedContinuation<Void, Never>) { self.cont = cont }
-                func finish() {
+                private let cont: CheckedContinuation<Bool, Never>
+                init(_ cont: CheckedContinuation<Bool, Never>) { self.cont = cont }
+                func finish(confirmed: Bool) {
                     lock.lock()
                     guard !resumed else {
                         lock.unlock()
@@ -942,20 +943,20 @@ public final class AGCameraEngine: NSObject, ObservableObject {
                     }
                     resumed = true
                     lock.unlock()
-                    cont.resume()
+                    cont.resume(returning: confirmed)
                 }
             }
             let gate = ResumeGate(cont)
 
-            // Safety timeout fallback in case hardware interrupts focus or Simulator skips callback
+            // Safety timeout fallback prevents deadlocks while honestly returning `false` (unconfirmed)
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.0) {
-                gate.finish()
+                gate.finish(confirmed: false)
             }
 
             sessionQueue.async { [weak self] in
                 guard let self, let device = self.currentDevice,
                       device.isFocusModeSupported(.locked) else {
-                    gate.finish()
+                    gate.finish(confirmed: false)
                     return
                 }
                 let clamped = AGMath.clamp(lensPosition, min: 0.0, max: 1.0)
@@ -963,12 +964,12 @@ public final class AGCameraEngine: NSObject, ObservableObject {
                     try device.lockForConfiguration()
                     device.setFocusModeLocked(lensPosition: clamped) { _ in
                         Task { @MainActor [weak self] in self?.currentLensPosition = clamped }
-                        gate.finish()
+                        gate.finish(confirmed: true)
                     }
                     device.unlockForConfiguration()
                 } catch {
                     AGLogger.camera.error("Manual focus error: \(error.localizedDescription)")
-                    gate.finish()
+                    gate.finish(confirmed: false)
                 }
             }
         }

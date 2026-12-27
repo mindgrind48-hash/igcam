@@ -25,6 +25,7 @@ public enum AGCaptureError: LocalizedError {
     case noActiveOutput
     case captureCancelled
     case formatUnavailable(String)
+    case focusLockTimedOut(Float)
     case encodingFailed
 
     public var errorDescription: String? {
@@ -32,6 +33,7 @@ public enum AGCaptureError: LocalizedError {
         case .noActiveOutput: return "Camera output is not ready."
         case .captureCancelled: return "Capture was cancelled."
         case .formatUnavailable(let msg): return msg
+        case .focusLockTimedOut(let pos): return String(format: "Lens failed to confirm focus lock at %.2f.", pos)
         case .encodingFailed: return "Failed to encode image file."
         }
     }
@@ -252,7 +254,14 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
                 try Task.checkCancellation()
                 let t = Float(i) / Float(safeSteps - 1)
                 let pos = nearPosition + (farPosition - nearPosition) * t
-                await cameraEngine.setManualFocusAndWait(lensPosition: pos)
+                var confirmed = await cameraEngine.setManualFocusAndWait(lensPosition: pos)
+                if !confirmed {
+                    try Task.checkCancellation()
+                    confirmed = await cameraEngine.setManualFocusAndWait(lensPosition: pos)
+                }
+                guard confirmed else {
+                    throw AGCaptureError.focusLockTimedOut(pos)
+                }
                 try Task.checkCancellation()
                 try await Task.sleep(nanoseconds: 180_000_000) // Post-lock mechanical lens damping
                 try Task.checkCancellation()

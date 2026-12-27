@@ -145,6 +145,35 @@ public final class AGVideoEngine: ObservableObject {
     private let backpressure = IGVideoBackpressureTracker()
     private var assetWriter: AVAssetWriter?
     private let writerQueue = DispatchQueue(label: "com.mindgrind.igcam.videowriter", qos: .userInitiated)
+    /// Tiny bounded retry ring (~64 KB for 16 × 1024-sample AAC/PCM buffers) eliminates micro-stutter
+    /// audio gaps during brief keyframe writer flushes while remaining strictly memory-bounded!
+    private final class AudioRetryBuffer: @unchecked Sendable {
+        private let maxSamples = 16
+        private var queue: [(sample: CMSampleBuffer, pts: CMTime)] = []
+        func append(_ sample: CMSampleBuffer, pts: CMTime) -> Bool {
+            var droppedOldest = false
+            if queue.count >= maxSamples {
+                queue.removeFirst()
+                droppedOldest = true
+            }
+            queue.append((sample, pts))
+            return droppedOldest
+        }
+        func drain(into input: AVAssetWriterInput, writer: AVAssetWriter, backpressure: IGVideoBackpressureTracker, onFail: () -> Void) {
+            while !queue.isEmpty && writer.status == .writing && input.isReadyForMoreMediaData {
+                let next = queue.removeFirst()
+                if input.append(next.sample) {
+                    backpressure.recordAudioAppended(pts: next.pts)
+                } else {
+                    onFail()
+                    queue.removeAll()
+                    return
+                }
+            }
+        }
+        func clear() { queue.removeAll() }
+    }
+    private let pendingAudio = AudioRetryBuffer()
     /// 16-bit half-float working CIContext preserves full 10-bit HDR HLG / Apple Log / Log 2 precision during resize/conversion!
     private let ciContext = CIContext(options: [
         .workingFormat: CIFormat.RGBAh,
@@ -339,6 +368,7 @@ public final class AGVideoEngine: ObservableObject {
         self.recordedDurationSeconds = 0.0
         self.lastError = nil
         self.recordingStartDate = Date()
+        writerQueue.async { [pendingAudio] in pendingAudio.clear() }
         backpressure.reset(requestedFPS: fps)
         recordingStats = backpressure.snapshot()
         gate.begin(writer: writer, videoInput: vInput, audioInput: aInput, adaptor: pxAdaptor, config: sessionCfg)
@@ -379,7 +409,7 @@ public final class AGVideoEngine: ObservableObject {
     /// Appends a raw video frame with lock-protected submission gate, monotonic PTS check,
     /// backpressure drop telemetry, zero-copy matching passthrough, and pre-render attachment propagation.
     public func appendVideoFrame(_ pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
-        _ = gate.enqueueIfAccepting(on: writerQueue) { [weak self] writer, vIn, _, adaptor, cfg in
+        _ = gate.enqueueIfAccepting(on: writerQueue) { [weak self] writer, vIn, aIn, adaptor, cfg in
             guard let self else { return }
             if writer.status != .writing {
                 self.reportWriterFailureIfNeeded(writer: writer, fallback: "Video writer stopped unexpectedly.")
@@ -388,6 +418,11 @@ public final class AGVideoEngine: ObservableObject {
             guard self.backpressure.acceptVideoTimestamp(presentationTime) else { return }
 
             self.gate.ensureSessionStarted(writer: writer, at: presentationTime)
+            // Opportunistically drain any buffered audio samples during brief writer recovery
+            self.pendingAudio.drain(into: aIn, writer: writer, backpressure: self.backpressure) {
+                self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed draining buffered audio sample.")
+            }
+            guard writer.status == .writing else { return }
             guard vIn.isReadyForMoreMediaData else {
                 self.backpressure.recordVideoWriterBusyDrop()
                 return
@@ -463,14 +498,24 @@ public final class AGVideoEngine: ObservableObject {
             }
             guard self.gate.hasStartedSession() else { return }
             guard self.backpressure.acceptAudioTimestamp(pts) else { return }
-            guard aIn.isReadyForMoreMediaData else {
-                self.backpressure.recordAudioWriterBusyDrop()
-                return
+
+            // Drain older buffered audio first to preserve strict chronological order
+            self.pendingAudio.drain(into: aIn, writer: writer, backpressure: self.backpressure) {
+                self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed draining buffered audio sample.")
             }
-            if aIn.append(sampleBuffer) {
-                self.backpressure.recordAudioAppended(pts: pts)
+            guard writer.status == .writing else { return }
+
+            if aIn.isReadyForMoreMediaData {
+                if aIn.append(sampleBuffer) {
+                    self.backpressure.recordAudioAppended(pts: pts)
+                } else {
+                    self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed appending audio sample.")
+                }
             } else {
-                self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed appending audio sample.")
+                // Bounded retry buffer prevents micro-glitches during transient writer backpressure
+                if self.pendingAudio.append(sampleBuffer, pts: pts) {
+                    self.backpressure.recordAudioWriterBusyDrop()
+                }
             }
         }
     }
@@ -478,7 +523,7 @@ public final class AGVideoEngine: ObservableObject {
     /// Appends a processed `CIImage` (opt-in baked video effects) using immutable `WriterSessionConfig`,
     /// monotonic PTS checking, drop tracking, and pre-render color/log attachment propagation.
     public func appendVideoCIImage(_ image: CIImage, sourceBuffer: CVPixelBuffer, presentationTime: CMTime) {
-        _ = gate.enqueueIfAccepting(on: writerQueue) { [weak self] writer, vIn, _, adaptor, cfg in
+        _ = gate.enqueueIfAccepting(on: writerQueue) { [weak self] writer, vIn, aIn, adaptor, cfg in
             guard let self else { return }
             if writer.status != .writing {
                 self.reportWriterFailureIfNeeded(writer: writer, fallback: "Video writer stopped during baked append.")
@@ -487,6 +532,10 @@ public final class AGVideoEngine: ObservableObject {
             guard self.backpressure.acceptVideoTimestamp(presentationTime) else { return }
 
             self.gate.ensureSessionStarted(writer: writer, at: presentationTime)
+            self.pendingAudio.drain(into: aIn, writer: writer, backpressure: self.backpressure) {
+                self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed draining buffered audio sample.")
+            }
+            guard writer.status == .writing else { return }
             guard vIn.isReadyForMoreMediaData,
                   let pool = adaptor.pixelBufferPool else {
                 self.backpressure.recordVideoWriterBusyDrop()
@@ -547,6 +596,12 @@ public final class AGVideoEngine: ObservableObject {
                     return
                 }
                 let started = self.gate.hasStartedSession()
+                if let aIn = finishInputs?.aIn {
+                    self.pendingAudio.drain(into: aIn, writer: writer, backpressure: self.backpressure) {
+                        self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed draining trailing audio sample.")
+                    }
+                }
+                self.pendingAudio.clear()
                 finishInputs?.vIn.markAsFinished()
                 finishInputs?.aIn.markAsFinished()
                 cont.resume(returning: started)

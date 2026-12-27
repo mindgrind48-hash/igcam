@@ -351,6 +351,12 @@ public struct AGProDrawer: View {
                 Toggle("Bake Styles & Beauty into Video", isOn: $settings.applyEffectsToVideo)
                     .font(.system(size: 12)).foregroundStyle(AGTheme.bone).tint(AGTheme.amber)
                     .disabled(isLockedDuringRec)
+                if settings.applyEffectsToVideo {
+                    Text("4K60/120 effects may drop frames under load; live DROP badge reports real FPS.")
+                        .font(.system(size: 9))
+                        .foregroundStyle(AGTheme.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 Toggle("External Storage Recording", isOn: $settings.recordToExternalStorage)
                     .font(.system(size: 12)).foregroundStyle(AGTheme.bone).tint(AGTheme.amber)
                     .disabled(isLockedDuringRec)
