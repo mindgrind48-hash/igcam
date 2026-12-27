@@ -281,7 +281,8 @@ public final class IGPanoramaSessionTracker: @unchecked Sendable {
     }
 
     private func pruneIfDoneLocked(id: UUID) {
-        guard let st = sessions[id], !st.isOpen, st.pending == 0, st.inFlight == 0 else { return }
+        // NEVER prune a session while `waitForInFlightAndFinalize` is still draining/retrieving its frames!
+        guard let st = sessions[id], !st.isOpen, !st.isDraining, st.pending == 0, st.inFlight == 0 else { return }
         sessions.removeValue(forKey: id)
     }
 }

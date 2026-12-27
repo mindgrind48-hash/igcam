@@ -96,29 +96,54 @@ public final class AGMonitoringAnalyzer: @unchecked Sendable {
             }
         } else if format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
                   format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange {
-            guard let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else {
+            guard let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0),
+                  let uvBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1) else {
                 return .empty(binCount: binCount)
             }
             let yWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
             let yHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
             let yRowWords = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0) / MemoryLayout<UInt16>.stride
+            let uvHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1)
+            let uvRowWords = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1) / MemoryLayout<UInt16>.stride
+            guard uvHeight > 0, uvRowWords > 0 else { return .empty(binCount: binCount) }
             let yPtr = yBase.assumingMemoryBound(to: UInt16.self)
+            let uvPtr = uvBase.assumingMemoryBound(to: UInt16.self)
             let isFullRange = (format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
             var y = 0
             while y < yHeight {
+                let uvY = min(uvHeight - 1, y >> 1)
                 let yRow = yPtr + y * yRowWords
+                let uvRow = uvPtr + uvY * uvRowWords
                 var x = 0
                 while x < yWidth {
-                    // 10-bit x420 stores significant bits in upper 10 bits of 16-bit word (shifted left by 6)
-                    let raw10 = Double(yRow[x] >> 6)
+                    // 10-bit x420 (P010) stores 10 significant bits in upper MSBs (shift right by 6)
+                    let rawY10 = Double(yRow[x] >> 6)
                     let luma = isFullRange
-                        ? AGMath.clamp(raw10 / 1023.0, min: 0.0, max: 1.0)
-                        : AGMath.clamp((raw10 - 64.0) / 876.0, min: 0.0, max: 1.0)
-                    let idx = min(binCount - 1, Int(luma * Double(binCount - 1)))
-                    lumaBins[idx] += 1
-                    rBins[idx] += 1
-                    gBins[idx] += 1
-                    bBins[idx] += 1
+                        ? AGMath.clamp(rawY10 / 1023.0, min: 0.0, max: 1.0)
+                        : AGMath.clamp((rawY10 - 64.0) / 876.0, min: 0.0, max: 1.0)
+                    let uvIdx = (x >> 1) * 2
+                    let cb: Double
+                    let cr: Double
+                    if uvIdx + 1 < uvRowWords {
+                        let cb10 = Double(uvRow[uvIdx] >> 6)
+                        let cr10 = Double(uvRow[uvIdx + 1] >> 6)
+                        let chromaScale = isFullRange ? 1023.0 : 896.0
+                        cb = (cb10 - 512.0) / chromaScale
+                        cr = (cr10 - 512.0) / chromaScale
+                    } else {
+                        cb = 0.0
+                        cr = 0.0
+                    }
+
+                    // BT.2020 non-constant-luminance YCbCr -> RGB reconstruction for 10-bit HDR/Log buffers
+                    let r = AGMath.clamp(luma + 1.4746 * cr, min: 0.0, max: 1.0)
+                    let g = AGMath.clamp(luma - 0.16455 * cb - 0.57135 * cr, min: 0.0, max: 1.0)
+                    let b = AGMath.clamp(luma + 1.8814 * cb, min: 0.0, max: 1.0)
+
+                    lumaBins[min(binCount - 1, Int(luma * Double(binCount - 1)))] += 1
+                    rBins[min(binCount - 1, Int(r * Double(binCount - 1)))] += 1
+                    gBins[min(binCount - 1, Int(g * Double(binCount - 1)))] += 1
+                    bBins[min(binCount - 1, Int(b * Double(binCount - 1)))] += 1
                     if luma >= 0.985 { hiClip += 1 }
                     if luma <= 0.015 { shClip += 1 }
                     sumLuma += luma

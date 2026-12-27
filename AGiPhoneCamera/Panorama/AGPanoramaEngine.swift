@@ -31,22 +31,38 @@ public final class AGPanoramaEngine: @unchecked Sendable {
             return nil
         }
 
-        let baseExtent = frames[0].extent.integral
+        // Cap per-frame working resolution to keep total working RAM safely bounded on iPhone.
+        let rawExtent = frames[0].extent.integral
+        guard rawExtent.width > 0, rawExtent.height > 0 else { return nil }
+        let maxFrameEdge: CGFloat = 2400.0
+        let fScale = min(1.0, maxFrameEdge / max(rawExtent.width, rawExtent.height))
+        let workingFrames: [CIImage] = fScale < 1.0
+            ? frames.map { $0.transformed(by: CGAffineTransform(scaleX: fScale, y: fScale)) }
+            : frames
+        let baseExtent = workingFrames[0].extent.integral
         let fh = Int(baseExtent.height)
         let fw = Int(baseExtent.width)
         guard fw > 0, fh > 0 else { return nil }
 
         var offsets: [CGPoint] = [.zero]
         var renderedFrames: [(bytes: [UInt8], width: Int, height: Int)] = []
-        guard let firstBuf = renderer.renderToRGBA8(frames[0], extent: baseExtent) else { return nil }
+        let maxSourceBudgetBytes: Int64 = 200_000_000
+        var sourceBytesUsed: Int64 = 0
+        guard let firstBuf = renderer.renderToRGBA8(workingFrames[0], extent: baseExtent) else { return nil }
         renderedFrames.append(firstBuf)
+        sourceBytesUsed += Int64(firstBuf.bytes.count)
 
         var cumulativeX: CGFloat = 0
         var cumulativeY: CGFloat = 0
-        for i in 1..<frames.count {
-            guard let prevCG = renderer.renderToCGImage(frames[i - 1], extent: baseExtent),
-                  let currCG = renderer.renderToCGImage(frames[i], extent: baseExtent),
-                  let currBuf = renderer.renderToRGBA8(frames[i], extent: baseExtent) else { continue }
+        for i in 1..<workingFrames.count {
+            let nextBytes = Int64(fw) * Int64(fh) * 4
+            guard sourceBytesUsed + nextBytes <= maxSourceBudgetBytes else {
+                AGLogger.studio.warning("Panorama source memory budget reached at \(renderedFrames.count) frames.")
+                break
+            }
+            guard let prevCG = renderer.renderToCGImage(workingFrames[i - 1], extent: baseExtent),
+                  let currCG = renderer.renderToCGImage(workingFrames[i], extent: baseExtent),
+                  let currBuf = renderer.renderToRGBA8(workingFrames[i], extent: baseExtent) else { continue }
             var dx: CGFloat = CGFloat(fw) * 0.5
             var dy: CGFloat = 0
             let req = VNTranslationalImageRegistrationRequest(targetedCGImage: currCG)
@@ -64,6 +80,7 @@ public final class AGPanoramaEngine: @unchecked Sendable {
             cumulativeY += dy
             offsets.append(CGPoint(x: cumulativeX, y: cumulativeY))
             renderedFrames.append(currBuf)
+            sourceBytesUsed += Int64(currBuf.bytes.count)
         }
 
         let stitched = Self.stitchRGBA8Frames(renderedFrames, offsets: offsets)
@@ -108,50 +125,85 @@ public final class AGPanoramaEngine: @unchecked Sendable {
         }
         let canvasW = max(1, Int((maxX - minX).rounded()))
         let canvasH = max(1, Int((maxY - minY).rounded()))
-        // Guard against Jetsam OOM on huge multi-frame panoramas
-        guard Int64(canvasW) * Int64(canvasH) <= 64_000_000 else {
+        // Strict iPhone working-memory budget: 24 MP output RGBA8 (96 MB max) + streaming horizontal strips!
+        let maxCanvasPixels: Int64 = 24_000_000
+        guard Int64(canvasW) * Int64(canvasH) <= maxCanvasPixels else {
             return ([], 0, 0)
         }
 
-        var accumR = [Float](repeating: 0, count: canvasW * canvasH)
-        var accumG = [Float](repeating: 0, count: canvasW * canvasH)
-        var accumB = [Float](repeating: 0, count: canvasW * canvasH)
-        var accumW = [Float](repeating: 0, count: canvasW * canvasH)
-
-        for (i, f) in frames.enumerated() {
-            let ox = Int((Double(offsets[i].x) - minX).rounded())
-            let oy = Int((Double(offsets[i].y) - minY).rounded())
-            let halfW = max(Float(1.0), Float(f.width) * 0.5)
-            for y in 0..<f.height {
-                let cy = oy + y
-                guard cy >= 0 && cy < canvasH else { continue }
-                for x in 0..<f.width {
-                    let cx = ox + x
-                    guard cx >= 0 && cx < canvasW else { continue }
-                    // Triangular feather weight peaks at frame center and tapers cleanly to 0 at edges
-                    let distFromCenter = abs(Float(x) - halfW) / halfW
-                    let w = max(Float(0.02), Float(1.0) - distFromCenter)
-                    let srcOff = (y * f.width + x) * 4
-                    let dstIdx = cy * canvasW + cx
-                    accumR[dstIdx] += Float(f.bytes[srcOff]) * w
-                    accumG[dstIdx] += Float(f.bytes[srcOff + 1]) * w
-                    accumB[dstIdx] += Float(f.bytes[srcOff + 2]) * w
-                    accumW[dstIdx] += w
-                }
-            }
+        // Precompute shifted integer origins once
+        let frameOrigins: [(ox: Int, oy: Int, halfW: Float)] = frames.enumerated().map { idx, f in
+            (
+                ox: Int((Double(offsets[idx].x) - minX).rounded()),
+                oy: Int((Double(offsets[idx].y) - minY).rounded()),
+                halfW: max(Float(1.0), Float(f.width) * 0.5)
+            )
         }
 
+        // Stream horizontal strips of 256 rows so peak accumulation RAM is O(canvasW * 256 * 16 B)
+        // instead of 4 full-canvas Float arrays (up to ~40x less peak memory!).
+        let stripHeight = min(256, canvasH)
+        var accumR = [Float](repeating: 0, count: canvasW * stripHeight)
+        var accumG = [Float](repeating: 0, count: canvasW * stripHeight)
+        var accumB = [Float](repeating: 0, count: canvasW * stripHeight)
+        var accumW = [Float](repeating: 0, count: canvasW * stripHeight)
         var out = [UInt8](repeating: 255, count: canvasW * canvasH * 4)
-        for p in 0..<(canvasW * canvasH) {
-            let w = accumW[p]
-            let off = p * 4
-            if w > 0.001 {
-                out[off]     = UInt8(AGMath.clamp(Double((accumR[p] / w).rounded()), min: 0, max: 255))
-                out[off + 1] = UInt8(AGMath.clamp(Double((accumG[p] / w).rounded()), min: 0, max: 255))
-                out[off + 2] = UInt8(AGMath.clamp(Double((accumB[p] / w).rounded()), min: 0, max: 255))
-            } else {
-                out[off] = 0; out[off + 1] = 0; out[off + 2] = 0
+
+        var stripStartY = 0
+        while stripStartY < canvasH {
+            let stripEndY = min(canvasH, stripStartY + stripHeight)
+            let rows = stripEndY - stripStartY
+            let activeCount = canvasW * rows
+            for k in 0..<activeCount {
+                accumR[k] = 0
+                accumG[k] = 0
+                accumB[k] = 0
+                accumW[k] = 0
             }
+
+            for (i, f) in frames.enumerated() {
+                let fo = frameOrigins[i]
+                let overlapStart = max(stripStartY, fo.oy)
+                let overlapEnd = min(stripEndY, fo.oy + f.height)
+                guard overlapStart < overlapEnd else { continue }
+                for cy in overlapStart..<overlapEnd {
+                    let sy = cy - fo.oy
+                    let localY = cy - stripStartY
+                    let dstRow = localY * canvasW
+                    let srcRow = sy * f.width
+                    for x in 0..<f.width {
+                        let cx = fo.ox + x
+                        guard cx >= 0 && cx < canvasW else { continue }
+                        let distFromCenter = abs(Float(x) - fo.halfW) / fo.halfW
+                        let w = max(Float(0.02), Float(1.0) - distFromCenter)
+                        let srcOff = (srcRow + x) * 4
+                        let dstIdx = dstRow + cx
+                        accumR[dstIdx] += Float(f.bytes[srcOff]) * w
+                        accumG[dstIdx] += Float(f.bytes[srcOff + 1]) * w
+                        accumB[dstIdx] += Float(f.bytes[srcOff + 2]) * w
+                        accumW[dstIdx] += w
+                    }
+                }
+            }
+
+            for localY in 0..<rows {
+                let cy = stripStartY + localY
+                let rowBase = localY * canvasW
+                let outRowBase = cy * canvasW
+                for x in 0..<canvasW {
+                    let p = rowBase + x
+                    let w = accumW[p]
+                    let off = (outRowBase + x) * 4
+                    if w > 0.001 {
+                        out[off]     = UInt8(AGMath.clamp(Double((accumR[p] / w).rounded()), min: 0, max: 255))
+                        out[off + 1] = UInt8(AGMath.clamp(Double((accumG[p] / w).rounded()), min: 0, max: 255))
+                        out[off + 2] = UInt8(AGMath.clamp(Double((accumB[p] / w).rounded()), min: 0, max: 255))
+                    } else {
+                        out[off] = 0; out[off + 1] = 0; out[off + 2] = 0
+                    }
+                }
+            }
+            stripStartY = stripEndY
         }
         return (out, canvasW, canvasH)
     }

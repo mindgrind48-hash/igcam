@@ -34,6 +34,7 @@ public final class AGPhotoLibraryEngine: ObservableObject {
     @Published public private(set) var items: [AGVaultItem] = []
     @Published public private(set) var photoAuthorizationStatus: PHAuthorizationStatus = .notDetermined
     @Published public private(set) var latestThumbnail: UIImage? = nil
+    @Published public private(set) var lastSaveError: String? = nil
 
     public let vaultDirectory: URL
     private let indexURL: URL
@@ -64,26 +65,45 @@ public final class AGPhotoLibraryEngine: ObservableObject {
         groupID: UUID? = nil,
         groupLabel: String? = nil,
         saveToSystemPhotos: Bool = true
-    ) async -> AGVaultItem {
+    ) async -> AGVaultItem? {
         let id = UUID()
         let ext = format.isRAW ? (renderedData == rawData ? "dng" : "heic") : format.fileExtension
         let fileName = "\(id.uuidString).\(ext)"
         let origName = "\(id.uuidString)_orig.\(rawData != nil && rawData == originalData ? "dng" : ext)"
         let rawName: String? = rawData != nil ? "\(id.uuidString).dng" : nil
+        let renderedURL = vaultDirectory.appendingPathComponent(fileName)
+        let originalURL = vaultDirectory.appendingPathComponent(origName)
+        let rawURL = rawName.map { vaultDirectory.appendingPathComponent($0) }
+        let sidecarURL = vaultDirectory.appendingPathComponent("\(id.uuidString).agrecipe.json")
 
+        var writtenURLs: [URL] = []
         do {
-            try renderedData.write(to: vaultDirectory.appendingPathComponent(fileName), options: .atomic)
-            try originalData.write(to: vaultDirectory.appendingPathComponent(origName), options: .atomic)
-            if let rawData, let rawName {
-                try rawData.write(to: vaultDirectory.appendingPathComponent(rawName), options: .atomic)
+            try renderedData.write(to: renderedURL, options: .atomic)
+            writtenURLs.append(renderedURL)
+            try originalData.write(to: originalURL, options: .atomic)
+            writtenURLs.append(originalURL)
+            if let rawData, let rawURL {
+                try rawData.write(to: rawURL, options: .atomic)
+                writtenURLs.append(rawURL)
             }
         } catch {
+            // Roll back partially written files and never insert a broken vault entry!
+            for url in writtenURLs {
+                try? FileManager.default.removeItem(at: url)
+            }
+            try? FileManager.default.removeItem(at: sidecarURL)
+            lastSaveError = error.localizedDescription
             AGLogger.library.error("Failed persisting vault capture \(fileName): \(error.localizedDescription)")
+            return nil
         }
+        lastSaveError = nil
 
-        // Write JSON sidecar alongside original for portable non-destructive editing
-        if let sidecar = try? JSONEncoder().encode(recipe) {
-            try? sidecar.write(to: vaultDirectory.appendingPathComponent("\(id.uuidString).agrecipe.json"), options: .atomic)
+        // Write JSON sidecar alongside original for portable non-destructive editing (non-fatal warning if skipped)
+        do {
+            let sidecar = try JSONEncoder().encode(recipe)
+            try sidecar.write(to: sidecarURL, options: .atomic)
+        } catch {
+            AGLogger.library.warning("Failed writing recipe sidecar \(sidecarURL.lastPathComponent): \(error.localizedDescription)")
         }
 
         var localID: String?

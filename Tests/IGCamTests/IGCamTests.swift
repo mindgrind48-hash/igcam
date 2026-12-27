@@ -836,4 +836,69 @@ final class IGCamTests: XCTestCase {
         XCTAssertEqual(frames, ["f1", "f2"])
         XCTAssertEqual(tracker.trackedSessionCount, 0)
     }
+
+    func testTenBitRGBHistogramReconstructsDistinctChromaChannels() throws {
+        var pb: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            8, 8,
+            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            nil,
+            &pb
+        )
+        guard status == kCVReturnSuccess, let buffer = pb else {
+            return XCTFail("Failed creating 10-bit x420 CVPixelBuffer")
+        }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        if let yBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 0),
+           let uvBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) {
+            let yRowWords = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) / MemoryLayout<UInt16>.stride
+            let uvRowWords = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1) / MemoryLayout<UInt16>.stride
+            let yPtr = yBase.assumingMemoryBound(to: UInt16.self)
+            let uvPtr = uvBase.assumingMemoryBound(to: UInt16.self)
+            // Strong red signal: mid luma (500), low Cb (256), high Cr (880), packed in upper 10 MSBs (<< 6)
+            for y in 0..<8 {
+                for x in 0..<8 {
+                    yPtr[y * yRowWords + x] = UInt16(500) << 6
+                }
+            }
+            for y in 0..<4 {
+                for x in 0..<4 {
+                    uvPtr[y * uvRowWords + x * 2] = UInt16(256) << 6
+                    uvPtr[y * uvRowWords + x * 2 + 1] = UInt16(880) << 6
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+
+        let hist = AGMonitoringAnalyzer(binCount: 32).analyze(pixelBuffer: buffer, step: 1)
+        XCTAssertNotEqual(hist.red, hist.blue, "10-bit x420 RGB histogram must reconstruct distinct R and B channels from CbCr plane")
+        let rPeak = hist.red.enumerated().max(by: { $0.element < $1.element })?.offset ?? 0
+        let bPeak = hist.blue.enumerated().max(by: { $0.element < $1.element })?.offset ?? 0
+        XCTAssertGreaterThan(rPeak, bPeak)
+    }
+
+    @MainActor
+    func testVaultSaveFailureReturnsNilAndDoesNotInsertBrokenItem() async throws {
+        // Point vaultDirectory at a regular file so writing inside it fails deterministically
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("igcam_blocker_\(UUID().uuidString)")
+        try Data("block".utf8).write(to: fileURL)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let lib = AGPhotoLibraryEngine(directory: fileURL)
+        let saved = await lib.saveCapture(
+            renderedData: Data([1, 2, 3]),
+            originalData: Data([1, 2, 3]),
+            rawData: nil,
+            format: .jpeg,
+            livePhotoMovieURL: nil,
+            lensLabel: "1×",
+            metadata: nil,
+            recipe: .stockDefault,
+            saveToSystemPhotos: false
+        )
+        XCTAssertNil(saved)
+        XCTAssertTrue(lib.items.isEmpty)
+        XCTAssertNotNil(lib.lastSaveError)
+    }
 }

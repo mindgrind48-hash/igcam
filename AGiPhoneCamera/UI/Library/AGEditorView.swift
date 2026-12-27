@@ -409,7 +409,7 @@ public struct AGEditorView: View {
                 if ok { AGHaptics.success() } else { AGHaptics.error() }
             case .heif, .jpeg, .tiff:
                 let capFormat: AGCaptureFormat = (format == .jpeg) ? .jpeg : ((format == .tiff) ? .tiff : .heif)
-                _ = await appState.library.saveCapture(
+                let saved = await appState.library.saveCapture(
                     renderedData: data,
                     originalData: data,
                     rawData: nil,
@@ -420,8 +420,13 @@ public struct AGEditorView: View {
                     recipe: currentRecipe,
                     groupLabel: "Export \(format.rawValue)"
                 )
-                statusMessage = "Exported \(format.rawValue) to Photos."
-                AGHaptics.success()
+                if saved != nil {
+                    statusMessage = "Exported \(format.rawValue) to Photos."
+                    AGHaptics.success()
+                } else {
+                    statusMessage = "Export failed: \(appState.library.lastSaveError ?? "Storage write error")."
+                    AGHaptics.error()
+                }
             }
         }
     }
