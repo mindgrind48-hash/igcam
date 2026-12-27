@@ -20,7 +20,9 @@ public final class AGImagePipeline: @unchecked Sendable {
         configuration: AGRenderConfiguration,
         skinMask: CIImage? = nil,
         depthMap: CIImage? = nil,
+        normalizedDepthMap: CIImage? = nil,
         personMask: CIImage? = nil,
+        hairMask: CIImage? = nil,
         isFinalCapture: Bool = false
     ) -> CIImage {
         // ZERO-OVERHEAD PASSTHROUGH: When stockOff mode is active and no beauty/portrait/LUT/dual-exp/style edits exist,
@@ -84,7 +86,10 @@ public final class AGImagePipeline: @unchecked Sendable {
                 image,
                 settings: configuration.portrait,
                 depthMap: depthMap,
-                personMask: personMask
+                normalizedDepthMap: normalizedDepthMap,
+                personMask: personMask,
+                hairMask: hairMask,
+                skinMask: skinMask
             )
         }
 

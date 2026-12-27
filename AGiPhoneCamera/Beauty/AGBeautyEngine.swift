@@ -27,8 +27,10 @@ public final class AGBeautyEngine: @unchecked Sendable {
         } else if isLivePreview {
             return input
         } else {
-            mask = AGSkinSegmentationEngine.buildChromaSkinProbabilityMask(from: input)?.cropped(to: extent)
-                ?? CIImage(color: .white).cropped(to: extent)
+            guard let chromaMask = AGSkinSegmentationEngine.buildChromaSkinProbabilityMask(from: input) else {
+                return input
+            }
+            mask = chromaMask.cropped(to: extent)
         }
 
         // 1. Frequency-separation smoothing + blemish softening
@@ -96,15 +98,10 @@ public final class AGBeautyEngine: @unchecked Sendable {
         blur.setValue(radius, forKey: kCIInputRadiusKey)
         guard let lowFreq = blur.outputImage?.cropped(to: extent) else { return input }
 
-        // Keep natural pores by restoring high-frequency residual scaled by `skinTexture` & `detailRestoration`
+        // Keep natural pores by restoring high-frequency residual scaled by `skinTexture` & `detailRestoration`.
+        // Mathematically equivalent to `lowFreq + (input - lowFreq) * keepHigh` via linear alpha mix,
+        // avoiding negative clipping while staying 100% GPU-accelerated.
         let keepHigh = AGMath.clamp(textureRetention * 0.65 + detailRestoration * 0.35, min: 0.0, max: 0.95)
-        guard let sub = CIFilter(name: "CISubtractBlendMode") else { return lowFreq }
-        // Actually compute: result = lowFreq + (input - lowFreq) * keepHigh via color kernel/linear algebra fallback:
-        // Safe exact Core Image path: use `CIColorMatrix` blend!
-        // Because `lowFreq` alone is 0% texture and `input` is 100% texture:
-        //   input * keepHigh + lowFreq * (1 - keepHigh)  ===  lowFreq + (input - lowFreq) * keepHigh !
-        // Wait — mathematically identical, zero negative clipping issues, 100% GPU-accelerated, and preserves full linear precision!
-        let _ = sub
         let mixFactor = AGMath.clamp(smoothAmount * (1.0 - keepHigh * 0.68), min: 0.0, max: 0.88)
 
         guard let alphaMat = CIFilter(name: "CIColorMatrix") else { return input }

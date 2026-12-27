@@ -24,7 +24,7 @@ permissions:
 jobs:
   build-test-package:
     name: Build, Test & Package igcam.ipa
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 45
 
     steps:
@@ -33,6 +33,7 @@ jobs:
 
       - name: Verify macOS runner, select newest Xcode & check iOS SDK
         run: |
+          set -euo pipefail
           echo "=== System ==="
           sw_vers
           uname -m
@@ -52,6 +53,7 @@ jobs:
 
       - name: Install XcodeGen
         run: |
+          set -euo pipefail
           if ! command -v xcodegen >/dev/null 2>&1; then
             echo "Installing prebuilt XcodeGen binary..."
             if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o /tmp/xcodegen.zip && unzip -q /tmp/xcodegen.zip -d /tmp; then
@@ -70,7 +72,7 @@ jobs:
           echo "=== Checking Metal Toolchain ==="
           if ! xcrun -sdk iphonesimulator metal --version >/dev/null 2>&1; then
             echo "Metal Toolchain missing; downloading component..."
-            xcodebuild -downloadComponent MetalToolchain || true
+            xcodebuild -downloadComponent MetalToolchain
           fi
           xcrun -sdk iphonesimulator metal --version
           xcrun -sdk iphonesimulator metal -c -target air64-apple-ios26.0-simulator AGiPhoneCamera/Metal/AGShaders.metal -o /tmp/AGShaders_sim.air 2>&1
@@ -79,6 +81,7 @@ jobs:
 
       - name: Generate igcam.xcodeproj
         run: |
+          set -euo pipefail
           xcodegen generate --spec project.yml
           ls -la igcam.xcodeproj
 
@@ -86,15 +89,16 @@ jobs:
         run: |
           set -euo pipefail
           SIM_ID=$(xcrun simctl list devices available -j | python3 -c "
-          import json, sys
+          import json, re, sys
           data = json.load(sys.stdin)
           candidates = []
           for rt, devs in data.get('devices', {}).items():
               if 'iOS' not in rt:
                   continue
+              ver = tuple(int(x) for x in re.findall(r'\d+', rt))
               for d in devs:
                   if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
-                      score = (3 if '17 Pro Max' in d['name'] else (2 if 'Pro Max' in d['name'] else 1), rt, d['name'])
+                      score = (3 if '17 Pro Max' in d['name'] else (2 if 'Pro Max' in d['name'] else 1), ver, d['name'])
                       candidates.append((score, d['udid'], d['name'], rt))
           if not candidates:
               sys.exit(1)
@@ -103,11 +107,14 @@ jobs:
           ")
           echo "Selected Simulator UDID: $SIM_ID"
           xcrun simctl boot "$SIM_ID" || true
+          xcrun simctl bootstatus "$SIM_ID" -b
+          rm -rf build/test.xcresult
           xcodebuild test \
             -project igcam.xcodeproj \
             -scheme igcam \
             -destination "platform=iOS Simulator,id=$SIM_ID" \
             -configuration Debug \
+            -resultBundlePath build/test.xcresult \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -118,7 +125,20 @@ jobs:
               tail -n 120 test.log || true
               exit 65
             }
+          grep -E "Executed [1-9][0-9]* tests" test.log || { echo "ERROR: Zero tests executed!"; tail -n 60 test.log; exit 1; }
           tail -n 40 test.log
+
+      - name: Upload Test Logs on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: igcam-test-logs
+          path: |
+            test.log
+            build.log
+            build/test.xcresult
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Build Release App for Physical iPhone Hardware (arm64)
         run: |
@@ -155,24 +175,32 @@ jobs:
           ls -la "$APP_PATH"
           echo "=== Binary Architecture ==="
           file "$APP_PATH/igcam"
-          lipo -info "$APP_PATH/igcam"
+          lipo -info "$APP_PATH/igcam" | tee /tmp/lipo.txt
+          grep -q "arm64" /tmp/lipo.txt || { echo "ERROR: Missing arm64 slice"; exit 1; }
           echo "=== Info.plist ==="
+          plutil -lint "$APP_PATH/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$APP_PATH/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP_PATH/Info.plist"
           echo "=== Metal Library Check ==="
-          ls -la "$APP_PATH/default.metallib" || echo "Note: default.metallib not emitted"
-          echo "=== StylePortCore Profiles Check ==="
+          test -s "$APP_PATH/default.metallib" || { echo "ERROR: default.metallib missing or empty!"; exit 1; }
+          ls -la "$APP_PATH/default.metallib"
+          echo "=== StylePortCore Profiles & License Check ==="
           test -f "$APP_PATH/Profiles/48-12/manifest.json" && echo "OK: Profiles/48-12/manifest.json bundled"
           test -f "$APP_PATH/Profiles/45-15/manifest.json" && echo "OK: Profiles/45-15/manifest.json bundled"
+          test -f "$APP_PATH/Profiles/live-photo-video/template.mov" && echo "OK: live-photo-video/template.mov bundled"
+          test -f "$APP_PATH/NOTICE.md" && echo "OK: NOTICE.md bundled"
+          test -f "$APP_PATH/LICENSE" && echo "OK: StylePortCore LICENSE bundled"
 
+          rm -rf dist
           mkdir -p dist/Payload
           cp -R "$APP_PATH" dist/Payload/
           cd dist
           zip -qry igcam.ipa Payload
           unzip -t igcam.ipa | tail -n 5
           shasum -a 256 igcam.ipa > igcam.ipa.sha256
+          shasum -a 256 -c igcam.ipa.sha256
           cat igcam.ipa.sha256
 
           cd ..
@@ -180,16 +208,17 @@ jobs:
 
           XCODE_VER=$(xcodebuild -version | tr '\n' ' ')
           SDK_VER=$(xcodebuild -showsdks | grep iphoneos | tail -n 1 | xargs)
+          APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist")
           SHA_SUM=$(awk '{print $1}' dist/igcam.ipa.sha256)
           IPA_SIZE=$(wc -c < dist/igcam.ipa | xargs)
           cat > dist/BUILD_INFO.txt <<EOF
           Application: igcam
           Bundle ID: com.mindgrind.igcam
-          Version: 1.0.0
+          Version: ${APP_VER}
           Build Number: ${GITHUB_RUN_NUMBER}
           Commit SHA: ${GITHUB_SHA}
           Branch/Ref: ${GITHUB_REF_NAME}
-          Runner: macos-26-intel (Intel x64 macOS host, cross-compiling arm64 iOS)
+          Runner: macos-26 (Apple Silicon arm64)
           Xcode: ${XCODE_VER}
           iOS SDK: ${SDK_VER}
           Minimum Deployment Target: iOS 26.0
@@ -219,14 +248,16 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/igcam.app"
+          APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist")
           TAG="${GITHUB_REF_NAME}"
           if ! [[ "$TAG" == v* ]]; then
-            TAG="v1.0.0"
+            TAG="v${APP_VER}"
           fi
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" \
             --title "igcam ${TAG} (Unsigned IPA)" \
-            --notes "Unsigned igcam build with GCam suite, iPhone 17 Pro Max square Center Stage front-camera fix, GPU Metal 16-bit HDR+/Dual Exposure/Skin Retouching, and StylePortCore Styles 3 bridge." \
-            --latest
+            --notes "Unsigned igcam build with GCam suite, iPhone 17 Pro Max square Center Stage front-camera fix, GPU Metal 16-bit HDR+/Dual Exposure/Skin Retouching, and StylePortCore Styles 3 bridge."
           gh release upload "$TAG" \
             dist/igcam.ipa \
             dist/igcam.ipa.sha256 \

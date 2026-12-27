@@ -34,6 +34,7 @@ public final class AppState: ObservableObject {
     @Published public var showingSettings = false
     @Published public var showingLUTStudio = false
     @Published public var isBeforeAfterComparing = false
+    @Published public private(set) var activeCaptureOperation: IGCaptureOperation = .idle
     @Published public var isCapturing = false
     @Published public var isLongExposureActive = false
     @Published public var longExposureProgress: Double = 0.0
@@ -51,28 +52,58 @@ public final class AppState: ObservableObject {
     @Published public var lastTopShotNote: String? = nil
     @Published public var lastFrontResolutionNote: String? = nil
     @Published public var lastStyles3Status: String? = nil
+    @Published public private(set) var isCameraViewVisible = false
+
+    private struct PipelineStateSnapshot {
+        var isPreviewBusy = false
+        var isVisionBusy = false
+        var pendingVideoBakeFrames = 0
+        var lastBakeDropLogTime: CFAbsoluteTime = 0
+        var lastVisionTimestamp: CFAbsoluteTime = 0
+        var latestConfig: AGRenderConfiguration = .stockDefault
+        var latestThermal: ProcessInfo.ThermalState = .nominal
+        var isBeforeAfter = false
+        var cachedSkinMask: CIImage?
+        var cachedDepthMap: CIImage?
+        var cachedNormalizedDepthMap: CIImage?
+        var activeLiveCaptureStacking = false
+        var activeVideoRecording = false
+        var activeBakeVideoEffects = false
+        var videoLiveBeautyEnabled = false
+        var isLongExp = false
+        var isAstro = false
+        var longExpInterval: Double = 0.25
+        var astroInterval: Double = 0.65
+        var activeStackToken: UUID? = nil
+        var lastStackCaptureTime: CFAbsoluteTime = 0
+    }
 
     private let previewQueue = DispatchQueue(label: "com.mindgrind.igcam.preview", qos: .userInteractive)
     private let visionQueue = DispatchQueue(label: "com.mindgrind.igcam.vision", qos: .utility)
-    nonisolated(unsafe) private var isPreviewBusy = false
-    nonisolated(unsafe) private var isVisionBusy = false
-    nonisolated(unsafe) private var lastVisionTimestamp: CFAbsoluteTime = 0
-    nonisolated(unsafe) private var latestConfigSnapshot: AGRenderConfiguration = .stockDefault
-    nonisolated(unsafe) private var latestThermalSnapshot: ProcessInfo.ThermalState = .nominal
-    nonisolated(unsafe) private var isBeforeAfterSnapshot = false
-    nonisolated(unsafe) private var cachedSkinMaskSafe: CIImage?
-    nonisolated(unsafe) private var cachedDepthMapSafe: CIImage?
-    nonisolated(unsafe) private var activeLiveCaptureStacking = false
-    nonisolated(unsafe) private var activeVideoRecording = false
+    private let videoBakeQueue = DispatchQueue(label: "com.mindgrind.igcam.videobake", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var pipelineState = PipelineStateSnapshot()
+    private let panoramaTracker = IGPanoramaSessionTracker()
     private var configCancellables: Set<AnyCancellable> = []
 
+    private static let maxPanoramaFrames = 12
+    private static let maxPendingVideoBakeFrames = 4
     private var longExposureFrames: [CIImage] = []
     private var longExposureStart: Date?
+    private var longExposureToken: UUID?
     private var astroFrames: [CIImage] = []
     private var astroStart: Date?
-    private var panoramaFrames: [CIImage] = []
+    private var astroToken: UUID?
+    private var activePanoramaSessionID: UUID?
+    private var pendingVideoStart = IGPendingVideoStartTracker()
+    private var focusStackTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
-    private var latestRawPixelBuffer: CVPixelBuffer?
+
+    private func withPipelineState<T>(_ body: (inout PipelineStateSnapshot) -> T) -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return body(&pipelineState)
+    }
 
     public init() {
         let lut = self.lutEngine
@@ -91,26 +122,128 @@ public final class AppState: ObservableObject {
     }
 
     public func onAppear() {
+        onCameraViewAppear()
+    }
+
+    public func onCameraViewAppear() {
+        isCameraViewVisible = true
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         syncSubsystemPowerStates()
+        // Prime startup preferences (including iOS 26+ Smart Framing enabledFramings)
+        // on the serial sessionQueue BEFORE `startRunning()` executes!
+        camera.primeStartupPreferences(
+            mirrorFront: settings.mirrorFrontCamera,
+            videoStabilization: settings.videoStabilizationEnabled,
+            smartFramingEnabled: settings.centerStage.smartFramingEnabled
+        )
         Task {
             await camera.requestPermissionsAndStart()
+            if settings.centerStage.fullSquareSensor {
+                settings.aspectRatio = .oneOne
+                camera.applyDynamicAspectRatio(.oneOne)
+            } else {
+                camera.applyDynamicAspectRatio(settings.aspectRatio)
+            }
+            if settings.recordToExternalStorage {
+                let res = settings.resolveExternalStorageURL()
+                if let warn = res.warning {
+                    showToast(warn)
+                }
+            }
+        }
+    }
+
+    /// Separates view visibility from `AVCaptureSession` ownership:
+    /// pausing UI-only work (motion/histogram) on disappear NEVER kills an active video recording or stack!
+    public func onCameraViewDisappear() {
+        isCameraViewVisible = false
+        motion.stop()
+        camera.isHistogramEnabled = false
+        if !isCaptureSessionBusy {
+            camera.isLiveFrameProcessingEnabled = false
+            camera.stopSession()
+        } else {
+            syncSubsystemPowerStates()
+        }
+    }
+
+    public func handleScenePhase(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            syncSubsystemPowerStates()
+            if isCameraViewVisible && !camera.isRunning && !(showingLibrary || showingSettings || showingLUTStudio) {
+                camera.startSession()
+            }
+        case .background:
+            if videoEngine.isRecording || activeCaptureOperation == .videoRecording {
+                finalizeActiveCaptureForInterruption(reason: videoEngine.isRecording ? "App moved to background · Saving recording" : "Recording start cancelled (backgrounded)")
+            } else if activeCaptureOperation == .focusStack {
+                cancelFocusStack()
+            } else if isLongExposureActive {
+                finalizeLongExposure()
+            } else if isAstroCapturing {
+                finalizeAstroCapture()
+            } else if isPanoramaCapturing {
+                stopPanoramaCapture(preserveExistingToast: true)
+            }
+            motion.stop()
+            camera.isHistogramEnabled = false
+            camera.isLiveFrameProcessingEnabled = false
+            camera.setSuspendedForOverlay(true)
+        case .inactive:
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    public func finalizeActiveCaptureForInterruption(reason: String) {
+        showToast(reason)
+        if videoEngine.isRecording {
+            stopActiveVideoRecording()
+        } else if activeCaptureOperation == .videoRecording {
+            // Cancel pending start awaiting format confirmation so UI never sticks in .videoRecording!
+            pendingVideoStart.cancel()
+            activeCaptureOperation = .idle
+            syncSubsystemPowerStates()
+        } else if activeCaptureOperation == .focusStack {
+            cancelFocusStack()
+        } else if isLongExposureActive {
+            finalizeLongExposure()
+        } else if isAstroCapturing {
+            finalizeAstroCapture()
+        } else if isPanoramaCapturing {
+            stopPanoramaCapture(preserveExistingToast: true)
+        }
+    }
+
+    /// Pushes current persisted/reset hardware preferences directly to `AGCameraEngine`
+    /// so startup and Reset All always leave the real camera matching the UI!
+    public func applyHardwareSettingsToCamera() {
+        camera.setMirrorFrontCamera(settings.mirrorFrontCamera)
+        camera.setVideoStabilizationEnabled(settings.videoStabilizationEnabled)
+        camera.setSmartFramingEnabled(settings.centerStage.smartFramingEnabled)
+        if settings.centerStage.fullSquareSensor {
+            settings.aspectRatio = .oneOne
+            camera.applyDynamicAspectRatio(.oneOne)
+        } else {
+            camera.applyDynamicAspectRatio(settings.aspectRatio)
         }
     }
 
     public func onDisappear() {
-        motion.stop()
-        camera.isLiveFrameProcessingEnabled = false
-        camera.isHistogramEnabled = false
-        camera.stopSession()
+        onCameraViewDisappear()
     }
 
     /// STRICT POWER & GPU GATE: Every module that is OFF consumes ZERO GPU/CPU/ISP/CoreMotion resources.
+    /// NEVER suspends `AVCaptureSession` during any active capture operation!
     public func syncSubsystemPowerStates() {
         let overlayOpen = showingLibrary || showingSettings || showingLUTStudio
-        camera.setSuspendedForOverlay(overlayOpen)
+        let hasActiveCapture = isCaptureSessionBusy
+        camera.setSuspendedForOverlay(overlayOpen && !hasActiveCapture)
 
         // CoreMotion only runs when Horizon Level is toggled ON or in Astro mode (never on stock idle!)
-        if !overlayOpen && (settings.overlays.showLevel || selectedMode == .astro) {
+        if isCameraViewVisible && !overlayOpen && (settings.overlays.showLevel || selectedMode == .astro) {
             motion.start()
         } else {
             motion.stop()
@@ -120,23 +253,49 @@ public final class AppState: ObservableObject {
         let needsDepth = !overlayOpen && (selectedMode == .portrait || settings.renderConfig.portrait.isEnabled)
         camera.setDepthStreamEnabled(needsDepth)
 
-        // CPU Histogram YUV scan only runs when Histogram toggle is ON
-        camera.isHistogramEnabled = !overlayOpen && settings.overlays.showHistogram
+        // CPU Histogram YUV scan only runs when Histogram toggle is ON, viewfinder is visible, and pressure is safe
+        let pressureCritical = camera.systemPressureLevel == .critical || camera.systemPressureLevel == .shutdown
+        camera.isHistogramEnabled = isCameraViewVisible && !overlayOpen && settings.overlays.showHistogram && !pressureCritical
 
-        // Live GPU preview frame pipeline ONLY runs when at least one effect/overlay/recording/stack needs pixels!
-        let needsStack = isLongExposureActive || isAstroCapturing || isPanoramaCapturing || videoEngine.isRecording
-        activeLiveCaptureStacking = isLongExposureActive || isAstroCapturing || isPanoramaCapturing
-        activeVideoRecording = videoEngine.isRecording
-        let needsGPU = !overlayOpen && (settings.needsGPUViewfinder || needsStack)
+        // Live GPU preview frame pipeline ONLY runs when preview effects, overlays, stacking, or baked video effects need pixels!
+        // Opening Settings/LUT sheet mid-recording MUST NOT freeze video or drop audio/video sync!
+        let needsStack = isLongExposureActive || isAstroCapturing || isPanoramaCapturing
+        let bakeEffectsToVideo = videoEngine.isRecording && settings.applyEffectsToVideo && (settings.renderConfig.hasAnyActiveProcessing || settings.videoLiveBeautyEnabled)
+        let needsGPU = needsStack || bakeEffectsToVideo || (!overlayOpen && settings.needsGPUViewfinder)
+
+        camera.isVideoFrameDeliveryEnabled = videoEngine.isRecording && !bakeEffectsToVideo
         camera.isLiveFrameProcessingEnabled = needsGPU
 
-        // Push lightweight immutable snapshots for the background preview queue
-        latestConfigSnapshot = settings.renderConfig
-        latestThermalSnapshot = camera.thermalState
-        isBeforeAfterSnapshot = isBeforeAfterComparing
+        let longExpInt = max(0.22, settings.longExposureDurationSeconds / 24.0)
+        let astroInt = max(0.25, settings.astroMaxSeconds / 36.0)
+        let cfgSnap = settings.renderConfig
+        let thermalSnap = AGCameraEngine.effectiveThermalState(thermal: camera.thermalState, pressure: camera.systemPressureLevel)
+        let cmpSnap = isBeforeAfterComparing
+        let beautyVideoOn = settings.videoLiveBeautyEnabled
+        let leActive = isLongExposureActive
+        let astroActive = isAstroCapturing
+        let recActive = videoEngine.isRecording
+        let activeTok = astroActive ? astroToken : (leActive ? longExposureToken : nil)
+
+        withPipelineState { st in
+            st.activeLiveCaptureStacking = leActive || astroActive
+            st.isLongExp = leActive
+            st.isAstro = astroActive
+            st.longExpInterval = longExpInt
+            st.astroInterval = astroInt
+            st.activeStackToken = activeTok
+            st.activeVideoRecording = recActive
+            st.activeBakeVideoEffects = bakeEffectsToVideo
+            st.videoLiveBeautyEnabled = beautyVideoOn
+            st.latestConfig = cfgSnap
+            st.latestThermal = thermalSnap
+            st.isBeforeAfter = cmpSnap
+            if !needsGPU {
+                st.cachedSkinMask = nil
+            }
+        }
 
         if !needsGPU {
-            cachedSkinMaskSafe = nil
             previewCIImage = nil
         }
     }
@@ -152,62 +311,233 @@ public final class AppState: ObservableObject {
             }
             .store(in: &configCancellables)
 
-        camera.onDepthFrame = { [weak self] depthData, _ in
-            guard let self else { return }
-            let depthImg = AGPortraitEngine.depthImage(from: depthData, targetSize: CGSize(width: 480, height: 640))
-            self.cachedDepthMapSafe = depthImg
-        }
+        // Proactively throttle preview GPU/histogram load as AVCaptureDevice.systemPressureState rises
+        camera.$systemPressureLevel
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] level in
+                guard let self else { return }
+                self.syncSubsystemPowerStates()
+                if level == .shutdown {
+                    self.showToast("Camera cooling required · System pressure critical")
+                } else if level == .critical {
+                    self.showToast("High camera pressure · Throttling preview load")
+                } else if level == .serious {
+                    self.showToast("Camera warming · Lowering preview load")
+                }
+            }
+            .store(in: &configCancellables)
 
-        camera.onAudioSample = { [weak self] sample in
+        videoEngine.onWriterFailure = { [weak self] msg in
             Task { @MainActor [weak self] in
-                guard let self, self.videoEngine.isRecording else { return }
-                self.videoEngine.appendAudioSample(sample)
+                guard let self else { return }
+                self.showToast("Recording error: \(msg)")
+                if self.videoEngine.isRecording {
+                    self.stopActiveVideoRecording()
+                }
             }
         }
 
-        camera.onVideoFrame = { [weak self] pixelBuffer, pts in
-            guard let self else { return }
-            if self.activeVideoRecording {
-                self.videoEngine.appendVideoFrame(pixelBuffer, presentationTime: pts)
+        camera.callbacks.setLifecycleHandler { [weak self] event in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch event {
+                case .interrupted(let reason):
+                    if self.isCaptureSessionBusy {
+                        self.finalizeActiveCaptureForInterruption(reason: "Interrupted: \(reason)")
+                    }
+                case .interruptionEnded:
+                    let overlayOpen = self.showingLibrary || self.showingSettings || self.showingLUTStudio
+                    if self.isCameraViewVisible && !overlayOpen && !self.camera.isRunning {
+                        self.camera.startSession()
+                    }
+                case .runtimeError(let err):
+                    if self.isCaptureSessionBusy {
+                        self.finalizeActiveCaptureForInterruption(reason: "Camera error: \(err)")
+                    } else {
+                        self.showToast("Camera error: \(err)")
+                    }
+                    let overlayOpen = self.showingLibrary || self.showingSettings || self.showingLUTStudio
+                    self.camera.recoverFromRuntimeError(allowStart: self.isCameraViewVisible && !overlayOpen) { [weak self] msg in
+                        Task { @MainActor [weak self] in
+                            self?.showToast(msg)
+                        }
+                    }
+                }
             }
-            // Drop immediately if previous frame is still rendering (zero frame pileup / zero Jetsam spike!)
-            guard !self.isPreviewBusy else { return }
-            self.isPreviewBusy = true
+        }
 
-            let config = self.latestConfigSnapshot
-            let thermal = self.latestThermalSnapshot
-            let comparing = self.isBeforeAfterSnapshot
-            let shouldAccumulate = self.activeLiveCaptureStacking
+        camera.callbacks.setDepthFrameHandler { [weak self] depthData, _ in
+            guard let self else { return }
+            let rawDepth = AGPortraitEngine.depthImage(from: depthData, targetSize: CGSize(width: 480, height: 640))
+            let normDepth = AGPortraitEngine.normalizedDisparityImage(from: depthData, targetSize: CGSize(width: 480, height: 640))
+            self.withPipelineState { st in
+                st.cachedDepthMap = rawDepth
+                st.cachedNormalizedDepthMap = normDepth
+            }
+        }
+
+        camera.callbacks.setAudioSampleHandler { [weak self] sample in
+            guard let self else { return }
+            guard self.withPipelineState({ $0.activeVideoRecording }) else { return }
+            self.videoEngine.appendAudioSample(sample)
+        }
+
+        camera.callbacks.setRawVideoSampleHandler { [weak self] pixelBuffer, pts in
+            guard let self else { return }
+            let shouldSend = self.withPipelineState { $0.activeVideoRecording && !$0.activeBakeVideoEffects }
+            guard shouldSend else { return }
+            self.videoEngine.appendVideoFrame(pixelBuffer, presentationTime: pts)
+        }
+
+        camera.callbacks.setVideoFrameHandler { [weak self] pixelBuffer, pts in
+            guard let self else { return }
+
+            // Bounded FIFO queue (max 4 in-flight frames) for opt-in baked video effects;
+            // explicitly counts & logs any overflow drop instead of silently pretending full FPS!
+            enum BakeDecision {
+                case skip
+                case overflow
+                case enqueue(config: AGRenderConfiguration, comparing: Bool, skinMask: CIImage?, depthMap: CIImage?, normalizedDepthMap: CIImage?, liveBeauty: Bool)
+            }
+            var shouldLogDrop = false
+            let decision = self.withPipelineState { st -> BakeDecision in
+                guard st.activeVideoRecording && st.activeBakeVideoEffects else { return .skip }
+                guard st.pendingVideoBakeFrames < Self.maxPendingVideoBakeFrames else {
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - st.lastBakeDropLogTime >= 1.5 {
+                        st.lastBakeDropLogTime = now
+                        shouldLogDrop = true
+                    }
+                    return .overflow
+                }
+                st.pendingVideoBakeFrames += 1
+                return .enqueue(config: st.latestConfig, comparing: st.isBeforeAfter, skinMask: st.cachedSkinMask, depthMap: st.cachedDepthMap, normalizedDepthMap: st.cachedNormalizedDepthMap, liveBeauty: st.videoLiveBeautyEnabled)
+            }
+            switch decision {
+            case .skip:
+                break
+            case .overflow:
+                self.videoEngine.recordBakeQueueDrop()
+                if shouldLogDrop {
+                    AGLogger.video.warning("Baked video queue full (max \(Self.maxPendingVideoBakeFrames)); dropped frame to bound memory.")
+                }
+            case .enqueue(let cfgIn, let comparing, let skinMask, let depthMap, let normDepthMap, let liveBeauty):
+                self.videoBakeQueue.async { [weak self] in
+                    guard let self else { return }
+                    defer { self.withPipelineState { $0.pendingVideoBakeFrames = max(0, $0.pendingVideoBakeFrames - 1) } }
+                    autoreleasepool {
+                        var cfg = cfgIn
+                        if liveBeauty && !cfg.beauty.isEnabled {
+                            cfg.beauty.apply(preset: .natural)
+                        }
+                        // Fast zero-copy path when no effect actually needs Core Image work
+                        if comparing || !cfg.hasAnyActiveProcessing {
+                            self.videoEngine.appendVideoFrame(pixelBuffer, presentationTime: pts)
+                            return
+                        }
+                        let fullCI = CIImage(cvPixelBuffer: pixelBuffer)
+                        let outCI = self.pipeline.process(
+                            fullCI,
+                            configuration: cfg,
+                            skinMask: skinMask,
+                            depthMap: depthMap,
+                            normalizedDepthMap: normDepthMap,
+                            isFinalCapture: false
+                        )
+                        self.videoEngine.appendVideoCIImage(outCI, sourceBuffer: pixelBuffer, presentationTime: pts)
+                    }
+                }
+            }
+
+            // Lock-synchronized preview busy flag (zero cross-queue race!)
+            let snap = self.withPipelineState { st -> (config: AGRenderConfiguration, thermal: ProcessInfo.ThermalState, comparing: Bool, shouldAccumulate: Bool, isAstro: Bool, minInterval: Double, stackToken: UUID?, skinMask: CIImage?, depthMap: CIImage?, normalizedDepthMap: CIImage?)? in
+                guard !st.isPreviewBusy else { return nil }
+                st.isPreviewBusy = true
+                let interval = st.isAstro ? st.astroInterval : st.longExpInterval
+                return (st.latestConfig, st.latestThermal, st.isBeforeAfter, st.activeLiveCaptureStacking, st.isAstro, interval, st.activeStackToken, st.cachedSkinMask, st.cachedDepthMap, st.cachedNormalizedDepthMap)
+            }
+            guard let s = snap else { return }
 
             self.previewQueue.async { [weak self] in
                 guard let self else { return }
-                defer { self.isPreviewBusy = false }
+                defer { self.withPipelineState { $0.isPreviewBusy = false } }
 
                 autoreleasepool {
-                    var ci = CIImage(cvPixelBuffer: pixelBuffer)
+                    let fullCI = CIImage(cvPixelBuffer: pixelBuffer)
+                    let fullMaxEdge = max(fullCI.extent.width, fullCI.extent.height)
+
+                    // Per-session Panorama accounting: late renders strictly affect ONLY their own sessionID!
+                    if let panoSessionID = self.panoramaTracker.claimPendingFrame() {
+                        var rendered: CIImage? = nil
+                        if fullMaxEdge > 0 {
+                            let pScale = min(1.0, 3840.0 / fullMaxEdge)
+                            let panoCI = pScale < 1.0 ? fullCI.transformed(by: CGAffineTransform(scaleX: pScale, y: pScale)) : fullCI
+                            if let cg = self.renderer.renderToCGImage(panoCI) {
+                                rendered = CIImage(cgImage: cg)
+                            }
+                        }
+                        if let acceptedCount = self.panoramaTracker.completeRenderAndStore(sessionID: panoSessionID, frame: rendered) {
+                            Task { @MainActor [weak self] in
+                                guard let self, self.isPanoramaCapturing, self.activePanoramaSessionID == panoSessionID else { return }
+                                self.panoramaFramesCount = max(self.panoramaFramesCount, acceptedCount)
+                                AGHaptics.tick()
+                            }
+                        }
+                    }
+
+                    // Duration-spaced Long Exposure / Astro high-res frame grab tagged with unique session token
+                    if s.shouldAccumulate, let tok = s.stackToken, fullMaxEdge > 0 {
+                        let shouldGrab = self.withPipelineState { st -> Bool in
+                            let now = CFAbsoluteTimeGetCurrent()
+                            guard now - st.lastStackCaptureTime >= s.minInterval else { return false }
+                            st.lastStackCaptureTime = now
+                            return true
+                        }
+                        if shouldGrab {
+                            let sScale = min(1.0, 2560.0 / fullMaxEdge)
+                            let stackCI = sScale < 1.0 ? fullCI.transformed(by: CGAffineTransform(scaleX: sScale, y: sScale)) : fullCI
+                            if let cg = self.renderer.renderToCGImage(stackCI) {
+                                let ownedCI = CIImage(cgImage: cg)
+                                Task { @MainActor [weak self] in
+                                    guard let self else { return }
+                                    if s.isAstro {
+                                        self.handleAstroFrame(ownedCI, token: tok)
+                                    } else {
+                                        self.handleLongExposureFrame(ownedCI, token: tok)
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     // Cap live GPU preview to max 960px (and downscale further under heat) so A19 Pro stays cool!
-                    let maxEdge = max(ci.extent.width, ci.extent.height)
-                    let targetEdge = 960.0 * Double(AGMetalRenderer.thermalPreviewScale(for: thermal))
-                    if maxEdge > targetEdge && maxEdge > 0 {
-                        let s = CGFloat(targetEdge / maxEdge)
-                        ci = ci.transformed(by: CGAffineTransform(scaleX: s, y: s))
+                    var ci = fullCI
+                    let targetEdge = 960.0 * Double(AGMetalRenderer.thermalPreviewScale(for: s.thermal))
+                    if fullMaxEdge > targetEdge && fullMaxEdge > 0 {
+                        let scale = CGFloat(targetEdge / fullMaxEdge)
+                        ci = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
                     }
 
                     // Throttled background Vision face/skin mask (max ~2.5 Hz at 384px — NEVER on MainActor!)
-                    let beautyActive = config.beauty.hasActiveEffect ||
-                        (config.style.texturePreset == .softSkin && config.style.textureIntensity > 0.05)
-                    if beautyActive && thermal != .critical {
-                        let now = CFAbsoluteTimeGetCurrent()
-                        if !self.isVisionBusy && (now - self.lastVisionTimestamp) >= 0.40 {
-                            self.isVisionBusy = true
-                            self.lastVisionTimestamp = now
+                    let beautyActive = s.config.beauty.hasActiveEffect ||
+                        (s.config.style.texturePreset == .softSkin && s.config.style.textureIntensity > 0.05)
+                    if beautyActive && s.thermal != .critical {
+                        let startVision = self.withPipelineState { st -> Bool in
+                            let now = CFAbsoluteTimeGetCurrent()
+                            guard !st.isVisionBusy && (now - st.lastVisionTimestamp) >= 0.40 else { return false }
+                            st.isVisionBusy = true
+                            st.lastVisionTimestamp = now
+                            return true
+                        }
+                        if startVision {
                             let vScale = min(1.0, 384.0 / max(ci.extent.width, ci.extent.height, 1.0))
                             let smallCI = ci.transformed(by: CGAffineTransform(scaleX: vScale, y: vScale))
                             let extent = ci.extent
                             self.visionQueue.async { [weak self] in
                                 guard let self else { return }
-                                defer { self.isVisionBusy = false }
+                                defer { self.withPipelineState { $0.isVisionBusy = false } }
                                 autoreleasepool {
                                     if let cg = self.renderer.renderToCGImage(smallCI) {
                                         let rawMask = self.skinEngine.buildSkinRegions(
@@ -218,33 +548,27 @@ public final class AppState: ObservableObject {
                                         if let rawMask {
                                             let sx = extent.width / max(rawMask.extent.width, 1)
                                             let sy = extent.height / max(rawMask.extent.height, 1)
-                                            self.cachedSkinMaskSafe = rawMask.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                                            let scaledMask = rawMask.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                                            self.withPipelineState { $0.cachedSkinMask = scaledMask }
                                         }
                                     }
                                 }
                             }
                         }
                     } else if !beautyActive {
-                        self.cachedSkinMaskSafe = nil
-                    }
-
-                    if shouldAccumulate {
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            if self.isLongExposureActive { self.handleLongExposureFrame(ci) }
-                            if self.isAstroCapturing { self.handleAstroFrame(ci) }
-                        }
+                        self.withPipelineState { $0.cachedSkinMask = nil }
                     }
 
                     let outCI: CIImage
-                    if comparing || !config.hasAnyActiveProcessing {
+                    if s.comparing || !s.config.hasAnyActiveProcessing {
                         outCI = ci
                     } else {
                         outCI = self.pipeline.process(
                             ci,
-                            configuration: config,
-                            skinMask: self.cachedSkinMaskSafe,
-                            depthMap: self.cachedDepthMapSafe,
+                            configuration: s.config,
+                            skinMask: s.skinMask,
+                            depthMap: s.depthMap,
+                            normalizedDepthMap: s.normalizedDepthMap,
                             isFinalCapture: false
                         )
                     }
@@ -257,9 +581,24 @@ public final class AppState: ObservableObject {
         }
     }
 
+    public var isCaptureSessionBusy: Bool {
+        activeCaptureOperation.blocksCameraChanges || videoEngine.isRecording || videoEngine.isFinishing
+    }
+
     public func switchMode(_ mode: AGCameraMode) {
+        guard mode != selectedMode else { return }
+        guard !isCaptureSessionBusy else {
+            showToast("Stop current capture before switching modes.")
+            AGHaptics.error()
+            return
+        }
+        let wasVideo = (selectedMode == .video)
         selectedMode = mode
         AGHaptics.detent()
+        if wasVideo && mode != .video {
+            // Restore full-resolution still-photo format when exiting Video mode!
+            camera.restoreStillPhotoFormat()
+        }
         switch mode {
         case .portrait:
             settings.renderConfig.portrait.isEnabled = true
@@ -281,21 +620,39 @@ public final class AppState: ObservableObject {
                 camera.selectLens(uw)
             }
             settings.renderConfig.portrait.isEnabled = false
-        case .night:
-            settings.renderConfig.processingMode = .smartHDR
-            settings.renderConfig.dynamicRangeLevel = .medium
-            settings.renderConfig.portrait.isEnabled = false
         case .video:
-            camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: settings.videoFPS)
+            camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: settings.videoFPS, stabilizationEnabled: settings.videoStabilizationEnabled)
             settings.renderConfig.portrait.isEnabled = false
-        case .photo, .longExposure, .panorama, .pro:
-            if mode != .portrait { settings.renderConfig.portrait.isEnabled = false }
+        case .photo, .longExposure, .panorama:
+            settings.renderConfig.portrait.isEnabled = false
         }
     }
 
     // MARK: Primary Shutter Action
 
     public func triggerShutter() {
+        // Always prioritize stopping/cancelling active operations regardless of selectedMode!
+        switch activeCaptureOperation {
+        case .videoRecording:
+            toggleVideoRecording()
+            return
+        case .focusStack:
+            cancelFocusStack()
+            return
+        case .longExposure:
+            toggleLongExposureCapture()
+            return
+        case .astro:
+            toggleAstroCapture()
+            return
+        case .panorama:
+            togglePanoramaCapture()
+            return
+        case .stillCapture, .videoFinishing:
+            return
+        case .idle:
+            break
+        }
         switch selectedMode {
         case .video:
             toggleVideoRecording()
@@ -311,7 +668,8 @@ public final class AppState: ObservableObject {
     }
 
     public func performStillCapture() async {
-        guard !isCapturing else { return }
+        guard activeCaptureOperation == .idle else { return }
+        activeCaptureOperation = .stillCapture
         if settings.timerSeconds > 0 {
             for sec in stride(from: settings.timerSeconds, through: 1, by: -1) {
                 countdownRemaining = sec
@@ -323,79 +681,121 @@ public final class AppState: ObservableObject {
 
         isCapturing = true
         AGHaptics.shutter()
-        defer { isCapturing = false }
+        defer {
+            isCapturing = false
+            if activeCaptureOperation == .stillCapture {
+                activeCaptureOperation = .idle
+            }
+        }
 
         do {
-            let config = settings.renderConfig
-            if config.processingMode == .smartHDR && config.hdrLevel != .off {
-                let frames = try await captureEngine.captureExposureBracket(
-                    frameCount: settings.exposureBracketCount,
-                    spreadEV: config.hdrLevel.bracketSpreadEV,
-                    preferRAW: false
-                )
-                let ciFrames = frames.compactMap { frame -> CIImage? in
-                    guard let data = frame.processedData else { return nil }
-                    return CIImage(data: data)
+            // Single centralized capture configuration shared across capture, processing, and saving
+            let cap = settings.currentCaptureConfiguration(mode: selectedMode, flashMode: camera.flashMode)
+            let config = cap.renderConfig
+            let supportedDims = camera.currentSupportedMaxPhotoDimensions()
+            let wantsPortrait = (cap.mode == .portrait || config.portrait.isEnabled)
+            let wantsStyles3 = cap.autoUnlockStyles3
+
+            // Stage 1: Capture source (single frame OR HDR exposure bracket — NO early return bypass!)
+            var primaryCaptured: AGCapturedFrameData?
+            var hdrFusedCI: CIImage?
+            var hdrCountLabel = ""
+
+            if config.processingMode == .smartHDR && config.hdrLevel != .off && !cap.format.isRAW {
+                // Cap HDR bracket resolution at 24MP to prevent 3-5x 48MP Jetsam memory spikes
+                let bracketRes: AGResolutionPreference = (cap.resolution == .max48MP) ? .balanced24MP : cap.resolution
+                if cap.resolution == .max48MP {
+                    showToast("HDR bracket capped at 24MP for memory safety.")
                 }
+                let bracketFrames = try await captureEngine.captureExposureBracket(
+                    frameCount: cap.exposureBracketCount,
+                    spreadEV: config.hdrLevel.bracketSpreadEV,
+                    preferRAW: false,
+                    resolution: bracketRes,
+                    supportedDimensions: supportedDims
+                )
+                let midIdx = bracketFrames.count / 2
+                if !bracketFrames.isEmpty {
+                    primaryCaptured = bracketFrames[midIdx]
+                }
+                let ciFrames = bracketFrames.compactMap { $0.processedData.flatMap { CIImage(data: $0) } }
                 if ciFrames.count >= 2,
                    let fused = hdrEngine.fuseFrames(ciFrames, options: AGHDRFusionOptions(level: config.hdrLevel)) {
-                    let styled = pipeline.process(fused.image, configuration: config, isFinalCapture: true)
-                    guard let cg = renderer.renderToCGImage(styled),
-                          let outData = AGCaptureEngine.encodeImage(cg, as: settings.captureFormat == .tiff ? .tiff : .heif) else {
-                        showToast("HDR encoding failed.")
-                        return
-                    }
-                    let origData = frames[frames.count / 2].processedData ?? outData
-                    _ = await library.saveCapture(
-                        renderedData: outData,
-                        originalData: origData,
-                        rawData: nil,
-                        format: .heif,
-                        livePhotoMovieURL: nil,
-                        lensLabel: camera.activePhysicalCameraName,
-                        metadata: AGRAWEngine.inspectMetadata(data: origData),
-                        recipe: config
-                    )
-                    showToast("Smart HDR fused \(fused.fusedFrameCount) frames")
-                    AGHaptics.success()
-                    return
+                    hdrFusedCI = fused.image
+                    hdrCountLabel = " · HDR \(fused.fusedFrameCount)f"
                 }
             }
 
-            let captured = try await captureEngine.capturePhoto(
-                format: settings.captureFormat,
-                resolution: settings.resolution,
-                flashMode: camera.flashMode,
-                livePhoto: settings.livePhotoEnabled,
-                zeroShutterLag: settings.useZeroShutterLag,
-                enableDepth: selectedMode == .portrait || config.portrait.isEnabled,
-                embedSemanticMattes: settings.autoUnlockStyles3OnSave || config.beauty.hasActiveEffect || config.style.texturePreset == .softSkin
-            )
+            if primaryCaptured == nil {
+                primaryCaptured = try await captureEngine.capturePhoto(
+                    format: cap.format,
+                    resolution: cap.resolution,
+                    flashMode: cap.flashMode,
+                    livePhoto: cap.livePhotoEnabled,
+                    zeroShutterLag: cap.zeroShutterLag,
+                    enableDepth: wantsPortrait,
+                    embedSemanticMattes: wantsStyles3 || config.beauty.hasActiveEffect || config.style.texturePreset == .softSkin,
+                    supportedDimensions: supportedDims
+                )
+            }
+
+            guard let captured = primaryCaptured else {
+                showToast("No image data returned by camera.")
+                return
+            }
 
             if captured.wasFallbackFromRAW, let note = captured.fallbackExplanation {
                 lastCaptureNotice = note
                 showToast(note)
             }
 
-            // FAST ZERO-FILTER STOCK PATH + NATIVE STYLES 3 UNLOCK:
-            // When user shoots stock HEIC with no in-app filters/beauty/actionPan/nightSight,
-            // save Apple's REAL native HEIC directly (preserving HDR gain map, MakerApple, native skin/face mattes & Styles 2!),
-            // and patch it directly with StylePortCore if `autoUnlockStyles3OnSave` is enabled!
+            let originalData = captured.rawDNGData ?? captured.processedData ?? Data()
+
+            // Stage 2: Native unbaked HEIC fast path (preserves REAL HDR gain map, depth/PortraitEffectsMatte
+            // for Apple Photos editable Depth `ƒ` slider, AND native Styles 2/3 metadata!)
+            let nonPortraitSoftwareEdits =
+                (config.processingMode != .stockOff) ||
+                config.dynamicRangeLevel != .off ||
+                abs(config.toneFusionRecoverHighlights) > 0.005 ||
+                abs(config.toneFusionLiftShadows) > 0.005 ||
+                abs(config.dualExposureHighlights) > 0.005 ||
+                abs(config.dualExposureShadows) > 0.005 ||
+                config.style.hasActiveEffect ||
+                config.grading.hasActiveEffect ||
+                config.beauty.hasActiveEffect ||
+                !config.activeLUTs.isEmpty
+
+            // Round-3 Bug #2 fix: if the user changed Portrait aperture, virtual lighting, or depth-map
+            // preview, run the software Portrait pipeline instead of skipping it via the native HEIC fast path!
+            let portraitCustomEffects = wantsPortrait && AGPortraitEngine.requiresSoftwareRender(for: config.portrait)
+
+            // Round-6 fix: inspect ACTUAL EXIF-oriented captured still photo dimensions (NOT video preview size!)
+            let actualPhotoSize: CGSize? = captured.processedData.flatMap { AGCaptureEngine.imageDimensions(from: $0) }
+                ?? captured.rawDNGData.flatMap { AGCaptureEngine.imageDimensions(from: $0) }
+            let cropNeedsSoftware: Bool
+            if let sz = actualPhotoSize, sz.height > 0 {
+                cropNeedsSoftware = abs(Double(sz.width / sz.height) - cap.aspectRatio.ratio) > 0.025
+            } else {
+                cropNeedsSoftware = false
+            }
+
             let needsSoftwarePixelPipeline =
-                config.hasAnyActiveProcessing ||
+                hdrFusedCI != nil ||
+                nonPortraitSoftwareEdits ||
+                portraitCustomEffects ||
+                cropNeedsSoftware ||
                 captured.rawDNGData != nil ||
-                selectedMode == .nightSight ||
-                selectedMode == .night ||
-                selectedMode == .actionPan ||
-                (camera.activePosition == .front && settings.centerStage.upscaleFrontTo24MPIfCapped) ||
-                settings.captureFormat == .tiff ||
-                settings.captureFormat == .jpeg
+                cap.mode == .nightSight ||
+                cap.mode == .actionPan ||
+                (camera.activePosition == .front && cap.upscaleFrontTo24MP) ||
+                cap.format == .tiff ||
+                cap.format == .jpeg
 
             if !needsSoftwarePixelPipeline, let nativeHEIC = captured.processedData {
                 var saveData = nativeHEIC
                 var s3Note = ""
-                var grpLabel: String? = nil
-                if settings.autoUnlockStyles3OnSave {
+                var grpLabel: String? = wantsPortrait ? "Native Portrait (Depth)" : nil
+                if wantsStyles3 {
                     do {
                         let patched = try styles3Bridge.unlockStyles3(
                             heicData: nativeHEIC,
@@ -404,8 +804,8 @@ public final class AppState: ObservableObject {
                             allowSDR: true
                         )
                         saveData = patched.data
-                        grpLabel = "Styles 3 (\(patched.modeLabel))"
-                        s3Note = " · Styles 3 Unlocked"
+                        grpLabel = wantsPortrait ? "Portrait + Styles 3" : "Styles 3 (\(patched.modeLabel))"
+                        s3Note = " · Styles 3"
                         lastStyles3Status = "OK (\(patched.modeLabel)): \(patched.textureSummary)"
                     } catch {
                         s3Note = " · S3 failed"
@@ -413,7 +813,7 @@ public final class AppState: ObservableObject {
                     }
                 }
                 let metaSummary = AGRAWEngine.inspectMetadata(data: nativeHEIC)
-                _ = await library.saveCapture(
+                let saved = try await library.saveCapture(
                     renderedData: saveData,
                     originalData: nativeHEIC,
                     rawData: nil,
@@ -424,27 +824,26 @@ public final class AppState: ObservableObject {
                     recipe: config,
                     groupLabel: grpLabel
                 )
-                showToast("Saved Native HEIF\(s3Note)")
+                let label = wantsPortrait ? "Saved Portrait HEIF (Depth intact)" : "Saved Native HEIF"
+                let vaultSuffix = vaultStatusSuffix(for: saved, separator: " ", wrapParens: true)
+                showToast("\(label)\(s3Note)\(vaultSuffix)")
                 AGHaptics.success()
                 return
             }
 
-            // Build source CIImage preferring genuine Bayer/ProRAW DNG development for IG Pure / Natural
+            // Stage 3: Unified software pipeline (handles HDR+, Night Sight, Action Pan, Portrait CIDepthBlurEffect,
+            // Beauty, Styles, LUTs, RAW/ProRAW, Aspect Crop, 24MP front upscale, AND preserves Depth + Styles 3!)
             let sourceCI: CIImage?
-            let originalData: Data
-            if let raw = captured.rawDNGData {
-                originalData = raw
+            if let fused = hdrFusedCI {
+                sourceCI = fused
+            } else if let raw = captured.rawDNGData {
                 let rawSettings = config.processingMode == .pure
                     ? AGRAWDevelopmentSettings.forPure(intensity: config.processingIntensity, lensCorrection: config.lensCorrectionEnabled)
                     : AGRAWDevelopmentSettings.forNatural(intensity: config.processingIntensity, lensCorrection: config.lensCorrectionEnabled)
                 sourceCI = rawEngine.developRAW(data: raw, settings: rawSettings)
                     ?? captured.processedData.flatMap { CIImage(data: $0) }
-            } else if let processed = captured.processedData {
-                originalData = processed
-                sourceCI = CIImage(data: processed)
             } else {
-                showToast("No image data returned by camera.")
-                return
+                sourceCI = captured.processedData.flatMap { CIImage(data: $0) }
             }
 
             guard let inputCI = sourceCI else {
@@ -452,60 +851,85 @@ public final class AppState: ObservableObject {
                 return
             }
 
-            // Compute high-resolution Vision skin mask when Beauty / Soft Skin is active
             var skinMask = captured.skinMatteCIImage
-            if (config.beauty.hasActiveEffect || config.style.texturePreset == .softSkin),
+            var personMask = captured.portraitMatteCIImage
+            let hairMask = captured.hairMatteCIImage
+            if (config.beauty.hasActiveEffect || config.style.texturePreset == .softSkin || wantsPortrait),
                let srcCG = renderer.renderToCGImage(inputCI) {
-                skinMask = skinEngine.buildSkinRegions(
+                let regions = skinEngine.buildSkinRegions(
                     for: srcCG,
                     semanticSkinMatte: captured.skinMatteCIImage,
-                    includePersonSegmentation: selectedMode == .portrait,
+                    includePersonSegmentation: wantsPortrait && personMask == nil,
                     renderer: renderer
-                ).skinMask
+                )
+                skinMask = regions.skinMask ?? skinMask
+                personMask = personMask ?? regions.personMask
             }
 
             let depthCI = captured.depthData.flatMap { AGPortraitEngine.depthImage(from: $0, targetSize: inputCI.extent.size) }
+            let normDepthCI = captured.depthData.flatMap { AGPortraitEngine.normalizedDisparityImage(from: $0, targetSize: inputCI.extent.size) }
             var finalCI = pipeline.process(
                 inputCI,
                 configuration: config,
                 skinMask: skinMask,
                 depthMap: depthCI,
+                normalizedDepthMap: normDepthCI,
+                personMask: personMask,
+                hairMask: hairMask,
                 isFinalCapture: true
             )
 
-            // GCam Night Sight chroma-first denoise
-            if selectedMode == .nightSight || selectedMode == .night {
-                finalCI = renderer.applyChromaDenoiseGPU(finalCI, strength: 0.45) ?? finalCI
+            // Night Sight chroma-first denoise NOW actually runs even when Smart HDR bracket fused first!
+            if cap.mode == .nightSight {
+                finalCI = renderer.applyChromaDenoiseGPU(finalCI, strength: cap.nightDenoiseStrength) ?? finalCI
             }
 
-            // GCam Action Pan directional background motion blur
-            if selectedMode == .actionPan {
+            // Action Pan directional background blur
+            if cap.mode == .actionPan {
                 finalCI = actionPanEngine.apply(finalCI, strength: 0.72, angleDegrees: 0.0)
             }
 
             // Optional honest 24MP front-sensor upscale when hardware caps native output below 24MP
-            if camera.activePosition == .front && settings.centerStage.upscaleFrontTo24MPIfCapped {
+            var didUpscaleFront = false
+            if camera.activePosition == .front && cap.upscaleFrontTo24MP {
                 let sr = IGSuperResEngine.upscaleTo24MPIfNeeded(finalCI)
                 finalCI = sr.image
+                didUpscaleFront = sr.wasUpscaled
                 lastFrontResolutionNote = sr.label
             } else if camera.activePosition == .front {
                 let mp = Double(finalCI.extent.width * finalCI.extent.height) / 1_000_000.0
                 lastFrontResolutionNote = String(format: "Native %.0fMP", mp.rounded())
             }
 
-            let outputFormat: AGCaptureFormat = (settings.captureFormat == .tiff || settings.captureFormat == .jpeg) ? settings.captureFormat : .heif
+            let outputFormat: AGCaptureFormat = (cap.format == .tiff || cap.format == .jpeg) ? cap.format : .heif
+            // Round-5 fix: embed depth ONLY when the software Portrait stage did NOT already blur pixels
+            // AND geometry was unchanged (no HDR fusion / crop / upscale misalignment!).
+            let portraitStageDidRun = config.portrait.isEnabled && (depthCI != nil || personMask != nil)
+            let geometryChanged = (hdrFusedCI != nil) || cropNeedsSoftware || didUpscaleFront
+            let embedDepthOnOutput = !portraitStageDidRun && !geometryChanged
             guard let finalCG = renderer.renderToCGImage(finalCI),
-                  var finalData = AGCaptureEngine.encodeImage(finalCG, as: outputFormat, metadata: captured.metadata) else {
+                  var finalData = AGCaptureEngine.encodeImage(
+                      finalCG,
+                      as: outputFormat,
+                      metadata: captured.metadata,
+                      depthData: embedDepthOnOutput ? captured.depthData : nil,
+                      portraitEffectsMatte: embedDepthOnOutput ? captured.portraitEffectsMatte : nil
+                  ) else {
                 showToast("Failed to encode image.")
                 return
             }
 
             var s3Toast = ""
-            var groupLbl: String? = nil
-            // Optional automatic Styles 3 unlock via StylePortCore (keeps untouched originalData!)
-            if settings.autoUnlockStyles3OnSave && outputFormat == .heif {
+            var groupLbl: String? = hdrCountLabel.isEmpty ? nil : "Smart HDR\(hdrCountLabel)"
+            if wantsStyles3 && outputFormat == .heif {
                 do {
-                    let patched = try styles3Bridge.unlockStyles3FromImage(finalCI, renderer: renderer, metadata: captured.metadata)
+                    // Prefer direct HEIC patching when depth was embedded so we don't re-render and strip depth!
+                    let patched: IGStyles3BridgeResult
+                    if embedDepthOnOutput, let direct = try? styles3Bridge.unlockStyles3(heicData: finalData, analyzePhoto: true, detectPeople: true, allowSDR: true) {
+                        patched = direct
+                    } else {
+                        patched = try styles3Bridge.unlockStyles3FromImage(finalCI, renderer: renderer, metadata: captured.metadata)
+                    }
                     finalData = patched.data
                     groupLbl = "Styles 3 (\(patched.modeLabel))"
                     s3Toast = " · S3"
@@ -517,7 +941,7 @@ public final class AppState: ObservableObject {
             }
 
             let metaSummary = AGRAWEngine.inspectMetadata(data: originalData)
-            _ = await library.saveCapture(
+            let saved = try await library.saveCapture(
                 renderedData: finalData,
                 originalData: originalData,
                 rawData: captured.rawDNGData,
@@ -529,7 +953,8 @@ public final class AppState: ObservableObject {
                 groupLabel: groupLbl
             )
             let badge = captured.rawDNGData != nil ? "DNG + \(outputFormat.rawValue)" : outputFormat.rawValue
-            showToast("Saved \(badge) · \(config.processingMode.rawValue)\(s3Toast)")
+            let vaultSuffix = vaultStatusSuffix(for: saved, separator: " ", wrapParens: true)
+            showToast("Saved \(badge)\(hdrCountLabel)\(s3Toast)\(vaultSuffix)")
             AGHaptics.success()
         } catch {
             AGHaptics.error()
@@ -540,36 +965,75 @@ public final class AppState: ObservableObject {
     // MARK: Focus Bracketing & Stacking
 
     public func performFocusStackCapture() async {
-        guard !isCapturing else { return }
+        guard activeCaptureOperation == .idle else {
+            showToast("Wait for current capture to finish.")
+            return
+        }
+        activeCaptureOperation = .focusStack
         isCapturing = true
         showToast("Capturing \(settings.focusBracketCount) focus frames...")
-        defer { isCapturing = false }
+        let steps = settings.focusBracketCount
+        let lensName = camera.activePhysicalCameraName
+        let recipe = settings.renderConfig
 
-        do {
-            let frames = try await captureEngine.captureFocusBracket(cameraEngine: camera, steps: settings.focusBracketCount)
-            let ciFrames = frames.compactMap { $0.processedData.flatMap { CIImage(data: $0) } }
-            guard ciFrames.count >= 2, let stacked = panoramaEngine.focusStack(ciFrames) else {
-                showToast("Focus stacking needs at least 2 sharp frames.")
-                return
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.focusStackTask = nil
+                self.isCapturing = false
+                if self.activeCaptureOperation == .focusStack {
+                    self.activeCaptureOperation = .idle
+                }
             }
-            guard let cg = renderer.renderToCGImage(stacked.image),
-                  let data = AGCaptureEngine.encodeImage(cg, as: .heif) else { return }
-            _ = await library.saveCapture(
-                renderedData: data,
-                originalData: data,
-                rawData: nil,
-                format: .heif,
-                livePhotoMovieURL: nil,
-                lensLabel: camera.activePhysicalCameraName,
-                metadata: nil,
-                recipe: settings.renderConfig,
-                groupLabel: "Focus Stack (\(stacked.sourceFrameCount))"
-            )
-            showToast("Focus stack saved (\(stacked.sourceFrameCount) frames)")
-            AGHaptics.success()
-        } catch {
-            showToast("Focus stack failed: \(error.localizedDescription)")
+            do {
+                let frames = try await self.captureEngine.captureFocusBracket(
+                    cameraEngine: self.camera,
+                    steps: steps,
+                    supportedDimensions: self.camera.currentSupportedMaxPhotoDimensions()
+                )
+                let ciFrames = frames.compactMap { $0.processedData.flatMap { CIImage(data: $0) } }
+                guard ciFrames.count >= 2 else {
+                    self.showToast("Focus stacking needs at least 2 sharp frames.")
+                    return
+                }
+                let encoded = await Task.detached(priority: .userInitiated) { [panoramaEngine = self.panoramaEngine, renderer = self.renderer] () -> (data: Data, count: Int)? in
+                    guard let stacked = panoramaEngine.focusStack(ciFrames),
+                          let cg = renderer.renderToCGImage(stacked.image),
+                          let data = AGCaptureEngine.encodeImage(cg, as: .heif) else { return nil }
+                    return (data, stacked.sourceFrameCount)
+                }.value
+                guard let encoded else {
+                    self.showToast("Focus stacking failed.")
+                    return
+                }
+                let saved = try await self.library.saveCapture(
+                    renderedData: encoded.data,
+                    originalData: encoded.data,
+                    rawData: nil,
+                    format: .heif,
+                    livePhotoMovieURL: nil,
+                    lensLabel: lensName,
+                    metadata: nil,
+                    recipe: recipe,
+                    groupLabel: "Focus Stack (\(encoded.count))"
+                )
+                let vaultSuffix = self.vaultStatusSuffix(for: saved, separator: " · ", wrapParens: false)
+                self.showToast("Focus stack saved (\(encoded.count) frames)\(vaultSuffix)")
+                AGHaptics.success()
+            } catch is CancellationError {
+                self.showToast("Focus stack cancelled · AF restored")
+            } catch {
+                self.showToast("Focus stack failed: \(error.localizedDescription)")
+            }
         }
+        focusStackTask = task
+        await task.value
+    }
+
+    public func cancelFocusStack() {
+        guard activeCaptureOperation == .focusStack else { return }
+        focusStackTask?.cancel()
+        showToast("Cancelling focus stack…")
     }
 
     // MARK: Long Exposure (Computational Multi-Frame Stack)
@@ -578,17 +1042,21 @@ public final class AppState: ObservableObject {
         if isLongExposureActive {
             finalizeLongExposure()
         } else {
+            guard activeCaptureOperation == .idle else { return }
             longExposureFrames.removeAll()
             longExposureStart = Date()
+            longExposureToken = UUID()
             longExposureProgress = 0.0
             isLongExposureActive = true
+            activeCaptureOperation = .longExposure
+            syncSubsystemPowerStates()
             AGHaptics.detent()
             showToast("Stacking \(settings.longExposureMode.rawValue) (\(Int(settings.longExposureDurationSeconds))s)")
         }
     }
 
-    private func handleLongExposureFrame(_ image: CIImage) {
-        guard let start = longExposureStart else { return }
+    private func handleLongExposureFrame(_ image: CIImage, token: UUID) {
+        guard isLongExposureActive, longExposureToken == token, let start = longExposureStart else { return }
         if longExposureFrames.count < 24 {
             longExposureFrames.append(image)
         }
@@ -601,32 +1069,49 @@ public final class AppState: ObservableObject {
     }
 
     private func finalizeLongExposure() {
+        guard isLongExposureActive else { return }
         isLongExposureActive = false
+        if activeCaptureOperation == .longExposure { activeCaptureOperation = .idle }
+        longExposureStart = nil
+        longExposureToken = nil
+        syncSubsystemPowerStates()
         let frames = longExposureFrames
+        let mode = settings.longExposureMode
+        let recipe = settings.renderConfig
+        let lensName = camera.activePhysicalCameraName
         longExposureFrames.removeAll()
         longExposureProgress = 0.0
         guard !frames.isEmpty else { return }
 
         Task {
-            guard let stacked = longExposureEngine.stackFrames(frames, mode: settings.longExposureMode),
-                  let cg = renderer.renderToCGImage(stacked),
-                  let data = AGCaptureEngine.encodeImage(cg, as: .heif) else {
+            let encoded = await Task.detached(priority: .userInitiated) { [longExposureEngine, renderer] () -> Data? in
+                guard let stacked = longExposureEngine.stackFrames(frames, mode: mode),
+                      let cg = renderer.renderToCGImage(stacked) else { return nil }
+                return AGCaptureEngine.encodeImage(cg, as: .heif)
+            }.value
+            guard let data = encoded else {
                 showToast("Long exposure stacking failed.")
                 return
             }
-            _ = await library.saveCapture(
-                renderedData: data,
-                originalData: data,
-                rawData: nil,
-                format: .heif,
-                livePhotoMovieURL: nil,
-                lensLabel: camera.activePhysicalCameraName,
-                metadata: nil,
-                recipe: settings.renderConfig,
-                groupLabel: "Stacked \(settings.longExposureMode.rawValue) (\(frames.count)f)"
-            )
-            showToast("Saved \(settings.longExposureMode.rawValue) · \(frames.count) stacked frames")
-            AGHaptics.success()
+            do {
+                let saved = try await library.saveCapture(
+                    renderedData: data,
+                    originalData: data,
+                    rawData: nil,
+                    format: .heif,
+                    livePhotoMovieURL: nil,
+                    lensLabel: lensName,
+                    metadata: nil,
+                    recipe: recipe,
+                    groupLabel: "Stacked \(mode.rawValue) (\(frames.count)f)"
+                )
+                let vaultSuffix = vaultStatusSuffix(for: saved, separator: " ", wrapParens: true)
+                showToast("Saved \(mode.rawValue) · \(frames.count) stacked frames\(vaultSuffix)")
+                AGHaptics.success()
+            } catch {
+                showToast("Long exposure save failed: \(error.localizedDescription)")
+                AGHaptics.error()
+            }
         }
     }
 
@@ -636,18 +1121,22 @@ public final class AppState: ObservableObject {
         if isAstroCapturing {
             finalizeAstroCapture()
         } else {
+            guard activeCaptureOperation == .idle else { return }
             astroFrames.removeAll()
             astroFramesCount = 0
             astroProgress = 0.0
             astroStart = Date()
+            astroToken = UUID()
             isAstroCapturing = true
+            activeCaptureOperation = .astro
+            syncSubsystemPowerStates()
             AGHaptics.detent()
             showToast("Astrophotography stacking (\(Int(settings.astroMaxSeconds))s)")
         }
     }
 
-    private func handleAstroFrame(_ image: CIImage) {
-        guard let start = astroStart else { return }
+    private func handleAstroFrame(_ image: CIImage, token: UUID) {
+        guard isAstroCapturing, astroToken == token, let start = astroStart else { return }
         if astroFrames.count < 36 {
             astroFrames.append(image)
             astroFramesCount = astroFrames.count
@@ -661,32 +1150,49 @@ public final class AppState: ObservableObject {
     }
 
     private func finalizeAstroCapture() {
+        guard isAstroCapturing else { return }
         isAstroCapturing = false
+        if activeCaptureOperation == .astro { activeCaptureOperation = .idle }
+        astroStart = nil
+        astroToken = nil
+        syncSubsystemPowerStates()
         let frames = astroFrames
+        let recipe = settings.renderConfig
+        let lensName = camera.activePhysicalCameraName
         astroFrames.removeAll()
+        astroFramesCount = 0
         astroProgress = 0.0
         guard !frames.isEmpty else { return }
 
         Task {
-            guard let stacked = astroEngine.stackAndDenoise(frames: frames, isAstro: true, denoiseStrength: 0.6),
-                  let cg = renderer.renderToCGImage(stacked),
-                  let data = AGCaptureEngine.encodeImage(cg, as: .heif) else {
+            let encoded = await Task.detached(priority: .userInitiated) { [astroEngine, renderer] () -> Data? in
+                guard let stacked = astroEngine.stackAndDenoise(frames: frames, isAstro: true, denoiseStrength: 0.6),
+                      let cg = renderer.renderToCGImage(stacked) else { return nil }
+                return AGCaptureEngine.encodeImage(cg, as: .heif)
+            }.value
+            guard let data = encoded else {
                 showToast("Astro stack failed.")
                 return
             }
-            _ = await library.saveCapture(
-                renderedData: data,
-                originalData: data,
-                rawData: nil,
-                format: .heif,
-                livePhotoMovieURL: nil,
-                lensLabel: camera.activePhysicalCameraName,
-                metadata: nil,
-                recipe: settings.renderConfig,
-                groupLabel: "Astro (\(frames.count)f)"
-            )
-            showToast("Saved Astro stack · \(frames.count) frames")
-            AGHaptics.success()
+            do {
+                let saved = try await library.saveCapture(
+                    renderedData: data,
+                    originalData: data,
+                    rawData: nil,
+                    format: .heif,
+                    livePhotoMovieURL: nil,
+                    lensLabel: lensName,
+                    metadata: nil,
+                    recipe: recipe,
+                    groupLabel: "Astro (\(frames.count)f)"
+                )
+                let vaultSuffix = vaultStatusSuffix(for: saved, separator: " ", wrapParens: true)
+                showToast("Saved Astro stack · \(frames.count) frames\(vaultSuffix)")
+                AGHaptics.success()
+            } catch {
+                showToast("Astro save failed: \(error.localizedDescription)")
+                AGHaptics.error()
+            }
         }
     }
 
@@ -711,7 +1217,7 @@ public final class AppState: ObservableObject {
                 return "Could not read original photo."
             }
 
-            _ = await library.saveCapture(
+            let saved = try await library.saveCapture(
                 renderedData: result.data,
                 originalData: result.data,
                 rawData: nil,
@@ -722,8 +1228,17 @@ public final class AppState: ObservableObject {
                 recipe: item.recipe,
                 groupLabel: "Styles 3 Unlocked (\(result.modeLabel))"
             )
-            AGHaptics.success()
-            return "Saved Styles 3 HEIC to Photos (\(result.textureSummary))"
+            if saved.photoKitLocalIdentifier != nil {
+                if library.lastSaveError != nil {
+                    AGHaptics.warning()
+                    return "Saved Styles 3 HEIC to Photos (vault index link failed)."
+                }
+                AGHaptics.success()
+                return "Saved Styles 3 HEIC to Photos (\(result.textureSummary))"
+            } else {
+                AGHaptics.warning()
+                return "Saved Styles 3 HEIC to igcam vault; Photos export failed (check permission)."
+            }
         } catch {
             AGHaptics.error()
             return "Styles 3 patch error: \(error.localizedDescription)"
@@ -734,74 +1249,204 @@ public final class AppState: ObservableObject {
 
     public func togglePanoramaCapture() {
         if isPanoramaCapturing {
-            isPanoramaCapturing = false
-            let frames = panoramaFrames
-            panoramaFrames.removeAll()
-            panoramaFramesCount = 0
-            guard frames.count >= 2 else {
-                showToast("Pan slowly to capture at least 2 frames.")
-                return
-            }
-            Task {
-                guard let result = panoramaEngine.stitchPanorama(frames),
-                      let cg = renderer.renderToCGImage(result.image),
-                      let data = AGCaptureEngine.encodeImage(cg, as: .heif) else {
-                    showToast("Panorama stitch failed.")
-                    return
-                }
-                _ = await library.saveCapture(
-                    renderedData: data,
-                    originalData: data,
-                    rawData: nil,
-                    format: .heif,
-                    livePhotoMovieURL: nil,
-                    lensLabel: camera.activePhysicalCameraName,
-                    metadata: nil,
-                    recipe: settings.renderConfig,
-                    groupLabel: "Pano \(result.width)×\(result.height)"
-                )
-                showToast("Panorama saved (\(result.width)×\(result.height))")
-                AGHaptics.success()
-            }
+            stopPanoramaCapture(preserveExistingToast: false)
         } else {
-            panoramaFrames.removeAll()
+            guard activeCaptureOperation == .idle else { return }
+            panoramaFramesCount = 0
+            let newID = panoramaTracker.beginSession(maxFrames: Self.maxPanoramaFrames)
+            activePanoramaSessionID = newID
             isPanoramaCapturing = true
+            activeCaptureOperation = .panorama
+            syncSubsystemPowerStates()
             addPanoramaSampleFrame()
         }
     }
 
+    private func stopPanoramaCapture(preserveExistingToast: Bool) {
+        guard isPanoramaCapturing, let sid = activePanoramaSessionID else { return }
+        activePanoramaSessionID = nil
+        isPanoramaCapturing = false
+        panoramaFramesCount = 0
+        syncSubsystemPowerStates()
+        let recipe = settings.renderConfig
+        let lensName = camera.activePhysicalCameraName
+
+        Task {
+            // Wait up to 2.0s for already-claimed in-flight renders to finish before finalizing!
+            guard let frames = await panoramaTracker.waitForInFlightAndFinalize(
+                sessionID: sid,
+                as: CIImage.self,
+                timeoutSeconds: 2.0
+            ) else {
+                if self.activeCaptureOperation == .panorama { self.activeCaptureOperation = .idle }
+                return
+            }
+            if self.activeCaptureOperation == .panorama { self.activeCaptureOperation = .idle }
+            self.syncSubsystemPowerStates()
+            guard frames.count >= 2 else {
+                if !preserveExistingToast {
+                    self.showToast("Pan slowly to capture at least 2 frames.")
+                }
+                return
+            }
+            let stitched = await Task.detached(priority: .userInitiated) { [panoramaEngine, renderer] () -> (data: Data, w: Int, h: Int)? in
+                guard let result = panoramaEngine.stitchPanorama(frames),
+                      let cg = renderer.renderToCGImage(result.image),
+                      let data = AGCaptureEngine.encodeImage(cg, as: .heif) else { return nil }
+                return (data, result.width, result.height)
+            }.value
+            guard let stitched else {
+                if !preserveExistingToast {
+                    self.showToast("Panorama stitch failed.")
+                }
+                return
+            }
+            do {
+                let saved = try await self.library.saveCapture(
+                    renderedData: stitched.data,
+                    originalData: stitched.data,
+                    rawData: nil,
+                    format: .heif,
+                    livePhotoMovieURL: nil,
+                    lensLabel: lensName,
+                    metadata: nil,
+                    recipe: recipe,
+                    groupLabel: "Pano \(stitched.w)×\(stitched.h)"
+                )
+                if !preserveExistingToast {
+                    let vaultSuffix = self.vaultStatusSuffix(for: saved, separator: " · ", wrapParens: false)
+                    self.showToast("Panorama saved (\(stitched.w)×\(stitched.h))\(vaultSuffix)")
+                    AGHaptics.success()
+                }
+            } catch {
+                if !preserveExistingToast {
+                    AGHaptics.error()
+                    self.showToast("Panorama save failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
     public func addPanoramaSampleFrame() {
-        guard isPanoramaCapturing, let img = previewCIImage else { return }
-        panoramaFrames.append(img)
-        panoramaFramesCount = panoramaFrames.count
-        AGHaptics.tick()
+        guard isPanoramaCapturing, let sid = activePanoramaSessionID else { return }
+        if !panoramaTracker.requestFrame(sessionID: sid) {
+            showToast("Panorama max \(Self.maxPanoramaFrames) frames reached.")
+        }
+    }
+
+    private func vaultStatusSuffix(for saved: AGVaultItem, separator: String, wrapParens: Bool) -> String {
+        if saved.photoKitLocalIdentifier == nil {
+            return wrapParens ? "\(separator)(Vault only)" : "\(separator)Vault only"
+        }
+        if library.lastSaveError != nil {
+            return wrapParens ? "\(separator)(Photos link unindexed)" : "\(separator)Photos link unindexed"
+        }
+        return ""
+    }
+
+    private func flushVideoBakeQueue() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            videoBakeQueue.async { cont.resume() }
+        }
     }
 
     // MARK: Video
 
+    private func stopActiveVideoRecording() {
+        guard videoEngine.isRecording else { return }
+        activeCaptureOperation = .videoFinishing
+        withPipelineState { $0.activeVideoRecording = false }
+        Task {
+            await flushVideoBakeQueue()
+            let url = await videoEngine.stopRecording()
+            camera.setVideoDataOutputRotationSuppressed(false)
+            if activeCaptureOperation == .videoFinishing { activeCaptureOperation = .idle }
+            syncSubsystemPowerStates()
+            let stats = videoEngine.currentStats()
+            let dropSuffix = (stats.totalVideoDrops + stats.totalAudioDrops > 0)
+                ? " · \(stats.totalVideoDrops)v/\(stats.totalAudioDrops)a dropped"
+                : ""
+            if let url {
+                let ok = await library.saveVideoToPhotos(url: url)
+                showToast((ok ? "Video saved to Photos" : "Video saved locally: \(url.lastPathComponent)") + dropSuffix)
+            } else {
+                showToast(videoEngine.lastError ?? "Recording stopped with error.")
+            }
+        }
+    }
+
     public func toggleVideoRecording() {
         if videoEngine.isRecording {
-            Task {
-                if let url = await videoEngine.stopRecording() {
-                    let ok = await library.saveVideoToPhotos(url: url)
-                    showToast(ok ? "Video saved to Photos" : "Video saved locally: \(url.lastPathComponent)")
-                } else {
-                    showToast(videoEngine.lastError ?? "Recording stopped with error.")
-                }
-            }
+            stopActiveVideoRecording()
         } else {
-            do {
-                let extURL = settings.recordToExternalStorage ? settings.externalStoragePath.map { URL(fileURLWithPath: $0) } : nil
-                try videoEngine.startRecording(
+            guard activeCaptureOperation == .idle && !videoEngine.isFinishing && !camera.isConfiguringVideoFormat else {
+                showToast(camera.isConfiguringVideoFormat ? "Applying video format…" : "Finishing previous capture…")
+                return
+            }
+            let startID = pendingVideoStart.begin()
+            activeCaptureOperation = .videoRecording
+            let useMetadataRotation = !settings.applyEffectsToVideo && !settings.needsGPUViewfinder
+            Task {
+                // Verify microphone authorization independently so video doesn't silently record silence!
+                let micGranted = await camera.ensureMicrophonePermission()
+                // Confirm video format synchronously on sessionQueue BEFORE starting writer!
+                let check = await camera.applyVideoColorProfileAndWait(
+                    settings.videoColorProfile,
                     resolution: settings.videoResolution,
                     fps: settings.videoFPS,
-                    codec: settings.videoCodec,
-                    colorProfile: settings.videoColorProfile,
-                    externalStorageDirectory: extURL
+                    stabilizationEnabled: settings.videoStabilizationEnabled,
+                    suppressVideoDataRotation: useMetadataRotation
                 )
-                showToast("Recording \(settings.videoResolution.rawValue) \(settings.videoFPS)fps · \(settings.videoCodec.rawValue)")
-            } catch {
-                showToast("Video error: \(error.localizedDescription)")
+                // Abort cleanly if an interruption/background cancelled this pending start while awaiting!
+                guard self.pendingVideoStart.consumeIfValid(startID), self.activeCaptureOperation == .videoRecording else {
+                    camera.setVideoDataOutputRotationSuppressed(false)
+                    return
+                }
+                guard check.ok else {
+                    camera.setVideoDataOutputRotationSuppressed(false)
+                    self.activeCaptureOperation = .idle
+                    showToast(check.warning ?? "Requested video format is unavailable.")
+                    AGHaptics.error()
+                    return
+                }
+                do {
+                    let extResult = settings.resolveExternalStorageURL()
+                    if let warn = extResult.warning {
+                        showToast(warn)
+                    }
+                    let isPortrait = AGVideoEngine.isPortraitOrientation(
+                        imageSize: camera.activePreviewImageSize,
+                        deviceOrientation: UIDevice.current.orientation
+                    )
+                    let rotCfg = useMetadataRotation
+                        ? AGVideoEngine.writerRotationConfig(captureAngleDegrees: camera.activeVideoRotationAngle, targetPortrait: isPortrait)
+                        : (writerPortrait: isPortrait, transform: CGAffineTransform.identity)
+                    let didPromote = try videoEngine.startRecording(
+                        resolution: settings.videoResolution,
+                        fps: settings.videoFPS,
+                        codec: settings.videoCodec,
+                        colorProfile: settings.videoColorProfile,
+                        portrait: rotCfg.writerPortrait,
+                        rotationTransform: rotCfg.transform,
+                        externalStorageDirectory: extResult.url
+                    )
+                    if !videoEngine.isRecording {
+                        camera.setVideoDataOutputRotationSuppressed(false)
+                        activeCaptureOperation = .idle
+                    }
+                    syncSubsystemPowerStates()
+                    let micSuffix = micGranted ? "" : " · No mic audio"
+                    if didPromote {
+                        showToast("HEVC Main10 used for 10-bit \(settings.videoColorProfile.rawValue)\(micSuffix)")
+                    } else {
+                        showToast("Recording \(settings.videoResolution.rawValue) \(settings.videoFPS)fps · \(settings.videoCodec.rawValue)\(micSuffix)")
+                    }
+                } catch {
+                    camera.setVideoDataOutputRotationSuppressed(false)
+                    if activeCaptureOperation == .videoRecording { activeCaptureOperation = .idle }
+                    syncSubsystemPowerStates()
+                    showToast("Video error: \(error.localizedDescription)")
+                }
             }
         }
     }

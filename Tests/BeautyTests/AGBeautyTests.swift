@@ -73,6 +73,9 @@ final class AGBeautyTests: XCTestCase {
         s.skinSmoothing = 1.0
         let out = beauty.apply(input, settings: s, skinMask: nil)
         XCTAssertEqual(out.extent, input.extent)
+        let inPx = try XCTUnwrap(renderer.renderToRGBA8(input))
+        let outPx = try XCTUnwrap(renderer.renderToRGBA8(out))
+        XCTAssertEqual(inPx.bytes, outPx.bytes)
     }
 
     private func variance(_ bytes: [UInt8], w: Int, xRange: Range<Int>, yRange: Range<Int>) -> Double {

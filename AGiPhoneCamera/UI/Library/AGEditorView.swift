@@ -14,15 +14,27 @@ public struct AGEditorView: View {
     @State private var showingOriginal = false
     @State private var showMetadata = false
     @State private var tab = 0
-    @State private var rating: Int
+    private enum StatusKind {
+        case info, success, warning, error
+
+        var color: Color {
+            switch self {
+            case .info: return AGTheme.bone
+            case .success: return AGTheme.okGreen
+            case .warning: return AGTheme.amber
+            case .error: return .red
+            }
+        }
+    }
+
     @State private var statusMessage: String?
+    @State private var statusKind: StatusKind = .info
     @State private var isUnlockingStyles3 = false
     @State private var renderTask: Task<Void, Never>?
 
     public init(item: AGVaultItem) {
         self.item = item
         self._recipe = State(initialValue: item.recipe)
-        self._rating = State(initialValue: item.rating)
     }
 
     public var body: some View {
@@ -81,13 +93,17 @@ public struct AGEditorView: View {
                         recipe.style = AGStyleSettings()
                         recipe.style.look = .agNeutral
                         recipe.style.lookIntensity = 0
+                        recipe.style.texturePreset = .standard
+                        recipe.style.textureIntensity = 0
                         recipe.grading = AGColorGradingSettings()
                         recipe.beauty.reset()
+                        recipe.portrait.isEnabled = false
+                        recipe.activeLUTs = []
                         recipe.processingMode = .stockOff
                         recipe.dynamicRangeLevel = .off
                         recipe.dualExposureHighlights = 0
                         recipe.dualExposureShadows = 0
-                        statusMessage = "Reset all edits on this photo."
+                        setStatus("Reset all edits on this photo.", kind: .info)
                     } label: {
                         Image(systemName: "arrow.counterclockwise")
                             .font(.subheadline)
@@ -95,10 +111,14 @@ public struct AGEditorView: View {
                     }
 
                     Button {
-                        appState.library.toggleFavorite(id: item.id)
+                        if !appState.library.toggleFavorite(id: item.id) {
+                            setStatus(appState.library.lastSaveError ?? "Could not update favorite status.", kind: .error)
+                            AGHaptics.error()
+                        }
                     } label: {
-                        Image(systemName: item.isFavorite ? "heart.fill" : "heart")
-                            .foregroundStyle(item.isFavorite ? .red : AGTheme.bone)
+                        let isFav = appState.library.items.first(where: { $0.id == item.id })?.isFavorite ?? item.isFavorite
+                        Image(systemName: isFav ? "heart.fill" : "heart")
+                            .foregroundStyle(isFav ? .red : AGTheme.bone)
                     }
                     Button { showMetadata.toggle() } label: {
                         Image(systemName: "info.circle")
@@ -134,7 +154,7 @@ public struct AGEditorView: View {
                 if let msg = statusMessage {
                     Text(msg)
                         .font(.caption)
-                        .foregroundStyle(AGTheme.okGreen)
+                        .foregroundStyle(statusKind.color)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 14)
                         .padding(.bottom, 4)
@@ -272,15 +292,6 @@ public struct AGEditorView: View {
         }
     }
 
-    private func loadFullSourceCI() -> CIImage? {
-        let origURL = appState.library.urlForOriginal(item)
-        if let rawURL = appState.library.urlForRAW(item),
-           let dev = appState.rawEngine.developRAW(url: rawURL, settings: .forNatural(intensity: recipe.processingIntensity)) {
-            return dev
-        }
-        return CIImage(contentsOf: origURL) ?? CIImage(contentsOf: appState.library.urlForRendered(item))
-    }
-
     private func loadPreviewSource() async {
         let origURL = appState.library.urlForOriginal(item)
         let renderedURL = appState.library.urlForRendered(item)
@@ -344,8 +355,13 @@ public struct AGEditorView: View {
         }
     }
 
+    private func setStatus(_ message: String, kind: StatusKind) {
+        statusMessage = message
+        statusKind = kind
+    }
+
     private func saveEdit() {
-        statusMessage = "Saving full-resolution edit..."
+        setStatus("Saving full-resolution edit...", kind: .info)
         let origURL = appState.library.urlForOriginal(item)
         let renderedURL = appState.library.urlForRendered(item)
         let rawURL = appState.library.urlForRAW(item)
@@ -369,48 +385,109 @@ public struct AGEditorView: View {
             }
             await MainActor.run {
                 guard let data else {
-                    statusMessage = "Failed to render edit."
+                    setStatus("Failed to render edit.", kind: .error)
+                    AGHaptics.error()
                     return
                 }
-                appState.library.updateRecipe(id: itemID, recipe: currentRecipe, updatedRenderedData: data)
-                statusMessage = "Saved non-destructive edit (original preserved)."
-                AGHaptics.success()
+                do {
+                    try appState.library.updateRecipe(id: itemID, recipe: currentRecipe, updatedRenderedData: data)
+                    if let warn = appState.library.lastSaveError {
+                        setStatus(warn, kind: .warning)
+                    } else {
+                        setStatus("Saved non-destructive edit (original preserved).", kind: .success)
+                    }
+                    AGHaptics.success()
+                } catch {
+                    setStatus("Edit save failed: \(error.localizedDescription)", kind: .error)
+                    AGHaptics.error()
+                }
             }
         }
     }
 
     private func exportToPhotos(format: AGExportFormat) {
-        statusMessage = "Exporting \(format.rawValue)..."
+        setStatus("Exporting \(format.rawValue)...", kind: .info)
+        let origURL = appState.library.urlForOriginal(item)
+        let renderedURL = appState.library.urlForRendered(item)
+        let rawURL = appState.library.urlForRAW(item)
+        let currentRecipe = recipe
+        let currentGeo = geometry
+        let rawEngine = appState.rawEngine
+        let editor = appState.editor
+        let lensLabel = item.lensLabel
+
         Task {
-            let src = loadFullSourceCI()
-            guard let src,
-                  let data = appState.editor.exportData(originalImage: src, configuration: recipe, geometry: geometry, format: format) else {
-                statusMessage = "Export failed."
+            let data: Data? = await Task.detached(priority: .userInitiated) {
+                autoreleasepool {
+                    let src: CIImage?
+                    if let rawURL,
+                       let dev = rawEngine.developRAW(url: rawURL, settings: .forNatural(intensity: currentRecipe.processingIntensity)) {
+                        src = dev
+                    } else {
+                        src = CIImage(contentsOf: origURL) ?? CIImage(contentsOf: renderedURL)
+                    }
+                    guard let src else { return nil }
+                    return editor.exportData(originalImage: src, configuration: currentRecipe, geometry: currentGeo, format: format)
+                }
+            }.value
+            guard let data else {
+                setStatus("Export failed.", kind: .error)
+                AGHaptics.error()
                 return
             }
-            _ = await appState.library.saveCapture(
-                renderedData: data,
-                originalData: data,
-                rawData: nil,
-                format: .heif,
-                livePhotoMovieURL: nil,
-                lensLabel: item.lensLabel,
-                metadata: nil,
-                recipe: recipe,
-                groupLabel: "Export \(format.rawValue)"
-            )
-            statusMessage = "Exported \(format.rawValue) to Photos."
-            AGHaptics.success()
+            switch format {
+            case .png:
+                let ok = await appState.library.saveImageDataToPhotos(data)
+                setStatus(ok ? "Exported PNG to Photos." : "PNG export failed (check Photos permission).", kind: ok ? .success : .error)
+                if ok { AGHaptics.success() } else { AGHaptics.error() }
+            case .heif, .jpeg, .tiff:
+                let capFormat: AGCaptureFormat = (format == .jpeg) ? .jpeg : ((format == .tiff) ? .tiff : .heif)
+                do {
+                    let saved = try await appState.library.saveCapture(
+                        renderedData: data,
+                        originalData: data,
+                        rawData: nil,
+                        format: capFormat,
+                        livePhotoMovieURL: nil,
+                        lensLabel: lensLabel,
+                        metadata: nil,
+                        recipe: currentRecipe,
+                        groupLabel: "Export \(format.rawValue)"
+                    )
+                    if saved.photoKitLocalIdentifier != nil {
+                        if appState.library.lastSaveError != nil {
+                            setStatus("Exported \(format.rawValue) to Photos (Photos index link failed).", kind: .warning)
+                            AGHaptics.warning()
+                        } else {
+                            setStatus("Exported \(format.rawValue) to Photos.", kind: .success)
+                            AGHaptics.success()
+                        }
+                    } else {
+                        setStatus("Saved \(format.rawValue) to igcam vault; Photos export failed (check Photos permission).", kind: .warning)
+                        AGHaptics.warning()
+                    }
+                } catch {
+                    setStatus("Export failed: \(error.localizedDescription)", kind: .error)
+                    AGHaptics.error()
+                }
+            }
         }
     }
 
     private func unlockInApplePhotos() {
         isUnlockingStyles3 = true
-        statusMessage = "Unlocking iOS 27 Styles 3 (Soft Skin / Texture / Grain)..."
+        setStatus("Unlocking iOS 27 Styles 3 (Soft Skin / Texture / Grain)...", kind: .info)
         Task {
             let msg = await appState.unlockStyles3ForVaultItem(item)
             isUnlockingStyles3 = false
-            statusMessage = msg
+            let lower = msg.lowercased()
+            if lower.contains("error") || lower.contains("could not") {
+                setStatus(msg, kind: .error)
+            } else if lower.contains("failed") {
+                setStatus(msg, kind: .warning)
+            } else {
+                setStatus(msg, kind: .success)
+            }
         }
     }
 }

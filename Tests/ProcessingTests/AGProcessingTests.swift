@@ -43,12 +43,12 @@ final class AGProcessingTests: XCTestCase {
         let offPx = try XCTUnwrap(renderer.renderToRGBA8(off))
         let strPx = try XCTUnwrap(renderer.renderToRGBA8(strong))
 
-        // Sample dark shadow pixel (x=6, y=32)
+        // Sample dark shadow pixel (x=6, y=32) and bright highlight pixel (x=58, y=32)
         let shadowIdx = (32 * 64 + 6) * 4
+        let highlightIdx = (32 * 64 + 58) * 4
         XCTAssertGreaterThan(Int(strPx.bytes[shadowIdx]), Int(offPx.bytes[shadowIdx]), "DRE Strong must lift real shadow pixel values over DRE Off")
-
-        // Ensure valid bounds and no NaN/wraparound
-        XCTAssertTrue(strPx.bytes.allSatisfy { $0 <= 255 })
+        XCTAssertLessThanOrEqual(Int(strPx.bytes[highlightIdx]), Int(offPx.bytes[highlightIdx]) + 2, "DRE Strong must not blow out highlights above DRE Off")
+        XCTAssertGreaterThanOrEqual(Int(strPx.bytes[highlightIdx]), 120, "DRE Strong must keep bright highlights intact")
     }
 
     func testFilmicShoulderCompressesBrightEndSmoothly() {

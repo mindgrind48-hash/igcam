@@ -16,7 +16,9 @@ public final class IGActionPanEngine: @unchecked Sendable {
         guard clamped > 0.02 else { return image }
 
         let extent = image.extent
-        let mask = personMask(for: image) ?? CIImage(color: .black).cropped(to: extent)
+        guard let mask = personMask(for: image) else {
+            return image
+        }
         let rad = Float(angleDegrees * .pi / 180.0)
 
         // Prefer GPU Metal Action Pan kernel

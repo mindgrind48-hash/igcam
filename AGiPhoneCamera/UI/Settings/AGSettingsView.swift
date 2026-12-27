@@ -46,6 +46,7 @@ public struct AGSettingsView: View {
                     .foregroundStyle(AGTheme.amber)
                     Button(role: .destructive) {
                         settings.resetAllToStockDefaults()
+                        appState.applyHardwareSettingsToCamera()
                         appState.syncSubsystemPowerStates()
                         AGHaptics.detent()
                     } label: {
@@ -63,6 +64,9 @@ public struct AGSettingsView: View {
                         }
                     Picker("Viewfinder Framing", selection: $settings.previewFitMode) {
                         ForEach(IGPreviewFitMode.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    Picker("Advanced Panel Position", selection: $settings.controlPanelPlacement) {
+                        ForEach(IGControlPanelPlacement.allCases) { Text($0.rawValue).tag($0) }
                     }
                     Toggle("Zero Shutter Lag Priority", isOn: $settings.useZeroShutterLag).tint(AGTheme.amber)
                     Picker("Timer", selection: $settings.timerSeconds) {
@@ -134,9 +138,14 @@ public struct AGSettingsView: View {
                     Toggle("Full 1:1 Square Sensor Ratio", isOn: $settings.centerStage.fullSquareSensor)
                         .tint(AGTheme.amber)
                         .onChange(of: settings.centerStage.fullSquareSensor) { _, val in
-                            let ratio: AGAspectRatio = val ? .oneOne : .threeFour
-                            settings.aspectRatio = ratio
-                            camera.applyDynamicAspectRatio(ratio)
+                            if val {
+                                settings.aspectRatio = .oneOne
+                                camera.applyDynamicAspectRatio(.oneOne)
+                            } else if settings.aspectRatio == .oneOne {
+                                // Only switch away from 1:1 — never clobber Reset All's .fourThree!
+                                settings.aspectRatio = .threeFour
+                                camera.applyDynamicAspectRatio(.threeFour)
+                            }
                         }
                     Toggle("Upscale Front to 24MP (Labeled)", isOn: $settings.centerStage.upscaleFrontTo24MPIfCapped)
                         .tint(AGTheme.amber)
@@ -155,7 +164,9 @@ public struct AGSettingsView: View {
                 }
 
                 Section("About igcam") {
-                    LabeledContent("Version", value: "1.1.0 (Build 2)")
+                    let shortVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+                    let buildNum = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "4"
+                    LabeledContent("Version", value: "\(shortVer) (Build \(buildNum))")
                     LabeledContent("Bundle ID", value: "com.mindgrind.igcam")
                     LabeledContent("Privacy", value: "100% On-Device Processing")
                     LabeledContent("StylePortCore License", value: "MITNC-1.0 (Shalielie)")
@@ -163,6 +174,9 @@ public struct AGSettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            .onDisappear {
+                settings.save()
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") {

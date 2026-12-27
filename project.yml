@@ -15,8 +15,8 @@ settings:
     TARGETED_DEVICE_FAMILY: "1"
     ENABLE_BITCODE: NO
     CODE_SIGN_STYLE: Manual
-    MARKETING_VERSION: "1.1.0"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "1.2.0"
+    CURRENT_PROJECT_VERSION: "4"
     SUPPORTS_MACCATALYST: NO
     SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
     SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
@@ -35,6 +35,10 @@ targets:
       - path: Vendor/StylePortCore/Resources/Profiles
         buildPhase: resources
         type: folder
+      - path: NOTICE.md
+        buildPhase: resources
+      - path: Vendor/StylePortCore/LICENSE
+        buildPhase: resources
     settings:
       base:
         PRODUCT_NAME: igcam
@@ -53,8 +57,8 @@ targets:
       properties:
         CFBundleDisplayName: "igcam"
         CFBundleName: "igcam"
-        CFBundleShortVersionString: "1.1.0"
-        CFBundleVersion: "2"
+        CFBundleShortVersionString: "1.2.0"
+        CFBundleVersion: "4"
         UILaunchStoryboardName: LaunchScreen
         UIRequiresFullScreen: true
         UIStatusBarHidden: true
@@ -85,6 +89,7 @@ targets:
             UTTypeTagSpecification:
               public.filename-extension:
                 - cube
+        UTExportedTypeDeclarations:
           - UTTypeIdentifier: com.mindgrind.igcam.preset
             UTTypeDescription: "igcam Preset Config (.igcam)"
             UTTypeConformsTo:

@@ -389,7 +389,7 @@ kernel void igGCamHDRNormalize(
     if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
     float3 sumC = accColorTex.read(gid).rgb;
     float sumW = max(accWeightTex.read(gid).r, 1e-5f);
-    outTex.write(float4(clamp(sumC / sumW, 0.0f, 1.0f), 1.0f), gid);
+    outTex.write(float4(max(sumC / sumW, float3(0.0f)), 1.0f), gid);
 }
 
 // MARK: - 8. Night Sight Chroma-First Denoise (Preserves Luminance Detail)

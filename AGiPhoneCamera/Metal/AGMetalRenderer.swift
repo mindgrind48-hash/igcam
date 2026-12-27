@@ -91,18 +91,19 @@ public final class AGMetalRenderer: @unchecked Sendable {
         }
     }
 
-    /// Applies real GPU focus peaking, zebra stripes, and clipping overlays onto a Metal texture when available.
-    public func applyOverlayKernels(
+    /// Encodes GPU focus peaking, zebra stripes, and clipping overlays onto an existing command buffer
+    /// with zero synchronous `waitUntilCompleted()` stall on the main rendering thread.
+    @discardableResult
+    public func encodeOverlayKernels(
+        into commandBuffer: MTLCommandBuffer,
         input: MTLTexture,
         output: MTLTexture,
         settings: AGOverlaySettings,
         phase: Float
-    ) {
-        guard let queue = commandQueue,
-              let pipeline = overlayPipeline,
-              let cmd = queue.makeCommandBuffer(),
-              let enc = cmd.makeComputeCommandEncoder() else {
-            return
+    ) -> Bool {
+        guard let pipeline = overlayPipeline,
+              let enc = commandBuffer.makeComputeCommandEncoder() else {
+            return false
         }
         struct Params {
             var peakingEnabled: Float
@@ -131,6 +132,21 @@ public final class AGMetalRenderer: @unchecked Sendable {
         let grid = MTLSize(width: output.width, height: output.height, depth: 1)
         enc.dispatchThreads(grid, threadsPerThreadgroup: threadsPerGroup)
         enc.endEncoding()
+        return true
+    }
+
+    /// Applies real GPU focus peaking, zebra stripes, and clipping overlays onto a Metal texture when available.
+    public func applyOverlayKernels(
+        input: MTLTexture,
+        output: MTLTexture,
+        settings: AGOverlaySettings,
+        phase: Float
+    ) {
+        guard let queue = commandQueue,
+              let cmd = queue.makeCommandBuffer(),
+              encodeOverlayKernels(into: cmd, input: input, output: output, settings: settings, phase: phase) else {
+            return
+        }
         cmd.commit()
         cmd.waitUntilCompleted()
     }
@@ -238,8 +254,9 @@ public final class AGMetalRenderer: @unchecked Sendable {
         var writeColor = accColorB
         var readWeight = accWeightA
         var writeWeight = accWeightB
+        var didAccumulateAny = false
 
-        for (idx, frame) in frames.enumerated() {
+        for frame in frames {
             guard let frameTex = makeRGBA16FloatTexture(from: frame, extent: bounds),
                   let cmd = queue.makeCommandBuffer(),
                   let enc = cmd.makeComputeCommandEncoder() else {
@@ -249,7 +266,7 @@ public final class AGMetalRenderer: @unchecked Sendable {
                 weightSum: 0,
                 ghostThreshold: ghostThreshold,
                 wellExposedSigma: wellExposedSigma,
-                isFirstFrame: idx == 0 ? 1.0 : 0.0
+                isFirstFrame: didAccumulateAny ? 0.0 : 1.0
             )
             enc.setComputePipelineState(mergePipe)
             enc.setTexture(refTex, index: 0)
@@ -265,7 +282,9 @@ public final class AGMetalRenderer: @unchecked Sendable {
             cmd.waitUntilCompleted()
             swap(&readColor, &writeColor)
             swap(&readWeight, &writeWeight)
+            didAccumulateAny = true
         }
+        guard didAccumulateAny else { return nil }
 
         guard let cmd = queue.makeCommandBuffer(),
               let enc = cmd.makeComputeCommandEncoder() else { return nil }
