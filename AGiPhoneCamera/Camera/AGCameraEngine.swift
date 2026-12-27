@@ -70,16 +70,15 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     public let sessionQueue = DispatchQueue(label: "com.mindgrind.agiphonecamera.session", qos: .userInitiated)
     public let videoDataQueue = DispatchQueue(label: "com.mindgrind.agiphonecamera.videodata", qos: .userInteractive)
 
-    // Frame consumer callback (for live preview, long exposure, panorama, video recording)
-    nonisolated(unsafe) public var onVideoFrame: ((CVPixelBuffer, CMTime) -> Void)?
-    /// Raw zero-overhead frame callback used during video recording when GPU preview/effects are OFF.
-    nonisolated(unsafe) public var onRawVideoSample: ((CVPixelBuffer, CMTime) -> Void)?
-    public var onAudioSample: ((CMSampleBuffer) -> Void)?
-    nonisolated(unsafe) public var onDepthFrame: ((AVDepthData, CMTime) -> Void)?
+    // Thread-safe lock-protected callback registry (zero `nonisolated(unsafe)` callbacks; invoked outside lock!)
+    public let callbacks = IGCameraCallbackRegistry()
+
     private struct FrameGateState {
         var histogramEnabled = false
         var liveFrameProcessingEnabled = false
         var videoFrameDeliveryEnabled = false
+        var frameCounter = 0
+        var fpsWindowStart: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     }
     private let frameGateLock = NSLock()
     private var frameGateState = FrameGateState()
@@ -138,13 +137,12 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     private var isSuspendedForOverlay = false
     private var activeDepthEnabled = false
     private let histogramAnalyzer = AGMonitoringAnalyzer(binCount: 64)
-    nonisolated(unsafe) private var frameCounter = 0
-    nonisolated(unsafe) private var fpsWindowStart = CFAbsoluteTimeGetCurrent()
     private var telemetryObservers: [NSKeyValueObservation] = []
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var rotationObserver: NSKeyValueObservation?
     private var smartFramingObserver: NSKeyValueObservation?
     private var thermalObserver: NSObjectProtocol?
+    private var sessionObservers: [NSObjectProtocol] = []
     private var currentMirrorFrontPreference: Bool = true
     private var currentRotationAngle: CGFloat = 90.0
     private var currentIsMirrored: Bool = false
@@ -164,15 +162,72 @@ public final class AGCameraEngine: NSObject, ObservableObject {
                 self?.thermalState = ProcessInfo.processInfo.thermalState
             }
         }
+        installSessionLifecycleObservers()
     }
 
     deinit {
         if let thermalObserver {
             NotificationCenter.default.removeObserver(thermalObserver)
         }
+        for obs in sessionObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        sessionObservers.removeAll()
+        callbacks.clearAll()
         rotationObserver?.invalidate()
         smartFramingObserver?.invalidate()
         telemetryObservers.removeAll()
+    }
+
+    private func installSessionLifecycleObservers() {
+        let nc = NotificationCenter.default
+        let interrupted = nc.addObserver(
+            forName: AVCaptureSession.wasInterruptedNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] note in
+            guard let self else { return }
+            let reasonText: String
+            if let raw = note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int,
+               let reason = AVCaptureSession.InterruptionReason(rawValue: raw) {
+                switch reason {
+                case .videoDeviceNotAvailableInBackground: reasonText = "App entered background"
+                case .audioDeviceInUseByAnotherClient: reasonText = "Microphone in use by another app"
+                case .videoDeviceInUseByAnotherClient: reasonText = "Camera in use by another app"
+                case .videoDeviceNotAvailableWithMultipleForegroundApps: reasonText = "Camera unavailable in multitasking"
+                case .videoDeviceNotAvailableDueToSystemPressure: reasonText = "System thermal/memory pressure"
+                default: reasonText = "Camera session interrupted"
+                }
+            } else {
+                reasonText = "Camera session interrupted"
+            }
+            Task { @MainActor [weak self] in self?.isRunning = false }
+            self.callbacks.invokeLifecycleEvent(.interrupted(reasonText))
+        }
+
+        let ended = nc.addObserver(
+            forName: AVCaptureSession.interruptionEndedNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            let running = self.session.isRunning
+            Task { @MainActor [weak self] in self?.isRunning = running }
+            self.callbacks.invokeLifecycleEvent(.interruptionEnded)
+        }
+
+        let runtimeErr = nc.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] note in
+            guard let self else { return }
+            let err = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription ?? "Unknown camera runtime error"
+            AGLogger.camera.error("AVCaptureSession runtime error: \(err)")
+            Task { @MainActor [weak self] in self?.isRunning = false }
+            self.callbacks.invokeLifecycleEvent(.runtimeError(err))
+        }
+        sessionObservers = [interrupted, ended, runtimeErr]
     }
 
     // MARK: Authorization & Startup
@@ -1225,7 +1280,8 @@ public final class AGCameraEngine: NSObject, ObservableObject {
 extension AGCameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate {
     nonisolated public func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output === audioDataOutput {
-            Task { @MainActor [weak self] in self?.onAudioSample?(sampleBuffer) }
+            // Invoke directly on capture queue via lock-protected registry (zero MainActor audio jitter!)
+            callbacks.invokeAudioSample(sampleBuffer)
             return
         }
         // Zero-overhead gate: read lock-synchronized flags once per sample buffer
@@ -1243,17 +1299,23 @@ extension AGCameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptur
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
         if deliverRaw {
-            onRawVideoSample?(pixelBuffer, pts)
+            callbacks.invokeRawVideoSample(pixelBuffer, pts: pts)
         }
 
         if runHist {
-            frameCounter += 1
             let now = CFAbsoluteTimeGetCurrent()
-            let elapsed = now - fpsWindowStart
+            var computedFPS: Double?
+            frameGateLock.lock()
+            frameGateState.frameCounter += 1
+            let elapsed = now - frameGateState.fpsWindowStart
             if elapsed >= 0.5 {
-                let fps = Double(frameCounter) / elapsed
-                frameCounter = 0
-                fpsWindowStart = now
+                computedFPS = Double(frameGateState.frameCounter) / elapsed
+                frameGateState.frameCounter = 0
+                frameGateState.fpsWindowStart = now
+            }
+            frameGateLock.unlock()
+
+            if let fps = computedFPS {
                 let hist = histogramAnalyzer.analyze(pixelBuffer: pixelBuffer, step: 12)
                 Task { @MainActor [weak self] in
                     self?.previewFPS = fps
@@ -1263,7 +1325,7 @@ extension AGCameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptur
         }
 
         if processLive {
-            onVideoFrame?(pixelBuffer, pts)
+            callbacks.invokeVideoFrame(pixelBuffer, pts: pts)
         }
     }
 
@@ -1274,6 +1336,6 @@ extension AGCameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptur
     }
 
     nonisolated public func depthDataOutput(_ output: AVCaptureDepthDataOutput, didOutput depthData: AVDepthData, timestamp: CMTime, connection: AVCaptureConnection) {
-        onDepthFrame?(depthData, timestamp)
+        callbacks.invokeDepthFrame(depthData, pts: timestamp)
     }
 }

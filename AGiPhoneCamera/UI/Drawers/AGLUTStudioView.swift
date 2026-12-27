@@ -78,6 +78,7 @@ public struct AGLUTStudioView: View {
                             Button("Delete", role: .destructive) {
                                 try? appState.lutEngine.deleteLUT(id: lut.id)
                                 settings.renderConfig.activeLUTs.removeAll { $0.lutID == lut.id }
+                                settings.save()
                                 appState.reloadLUTLibrary()
                             }
                             Button("Rename") {

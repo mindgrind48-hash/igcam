@@ -249,10 +249,13 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         var results: [AGCapturedFrameData] = []
         do {
             for i in 0..<safeSteps {
+                try Task.checkCancellation()
                 let t = Float(i) / Float(safeSteps - 1)
                 let pos = nearPosition + (farPosition - nearPosition) * t
                 await cameraEngine.setManualFocusAndWait(lensPosition: pos)
-                try await Task.sleep(nanoseconds: 180_000_000) // Allow lens actuator to physically settle
+                try Task.checkCancellation()
+                try await Task.sleep(nanoseconds: 180_000_000) // Post-lock mechanical lens damping
+                try Task.checkCancellation()
                 let frame = try await capturePhoto(
                     format: .heif,
                     resolution: .standard12MP,

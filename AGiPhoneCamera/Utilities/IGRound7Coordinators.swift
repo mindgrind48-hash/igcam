@@ -1,0 +1,542 @@
+import Foundation
+import AVFoundation
+import CoreMedia
+import CoreVideo
+
+// MARK: - 1. Authoritative Capture Operation State Model
+
+/// Single authoritative model of what capture operation currently owns the camera hardware.
+public enum IGCaptureOperation: String, Equatable, Sendable {
+    case idle
+    case stillCapture
+    case focusStack
+    case longExposure
+    case astro
+    case panorama
+    case videoRecording
+    case videoFinishing
+
+    /// True whenever switching modes, lenses, formats, or resetting hardware would corrupt the active operation.
+    public var blocksCameraChanges: Bool {
+        self != .idle
+    }
+
+    public var isCancellable: Bool {
+        switch self {
+        case .focusStack, .longExposure, .astro, .panorama, .videoRecording:
+            return true
+        case .idle, .stillCapture, .videoFinishing:
+            return false
+        }
+    }
+}
+
+// MARK: - 2. Per-Session Panorama Tracker (Zero Cross-Session Counter Corruption)
+
+/// Lock-protected per-session accounting for Panorama renders.
+/// Every session gets a unique `UUID` entry so late renders completing from a stopped session
+/// can NEVER decrement a newer session's counters or append frames to it.
+public final class IGPanoramaSessionTracker: @unchecked Sendable {
+    public struct SessionSnapshot: Equatable, Sendable {
+        public let sessionID: UUID
+        public let maxFrames: Int
+        public let pending: Int
+        public let inFlight: Int
+        public let accepted: Int
+        public let isOpen: Bool
+        public let isFinalized: Bool
+    }
+
+    private struct SessionState {
+        let maxFrames: Int
+        var pending: Int = 0
+        var inFlight: Int = 0
+        var accepted: Int = 0
+        var isOpen: Bool = true
+        var isFinalized: Bool = false
+    }
+
+    private let lock = NSLock()
+    private var sessions: [UUID: SessionState] = [:]
+    private var activeSessionID: UUID? = nil
+
+    public init() {}
+
+    /// Starts a brand-new Panorama session and closes any previously active session without resetting its in-flight counts.
+    @discardableResult
+    public func beginSession(maxFrames: Int) -> UUID {
+        lock.lock()
+        defer { lock.unlock() }
+        if let oldID = activeSessionID, var old = sessions[oldID] {
+            old.isOpen = false
+            old.pending = 0
+            sessions[oldID] = old
+            pruneIfDoneLocked(id: oldID)
+        }
+        let id = UUID()
+        sessions[id] = SessionState(maxFrames: max(1, maxFrames))
+        activeSessionID = id
+        return id
+    }
+
+    /// Requests one new Panorama frame slot if total (`accepted + pending + inFlight`) is still under `maxFrames`.
+    @discardableResult
+    public func requestFrame(sessionID: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeSessionID == sessionID,
+              var st = sessions[sessionID],
+              st.isOpen,
+              !st.isFinalized,
+              (st.accepted + st.pending + st.inFlight) < st.maxFrames else {
+            return false
+        }
+        st.pending += 1
+        sessions[sessionID] = st
+        return true
+    }
+
+    /// Claims one pending frame for rendering from the currently active session, moving it atomically to `inFlight`.
+    public func claimPendingFrame() -> UUID? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let id = activeSessionID,
+              var st = sessions[id],
+              st.isOpen,
+              !st.isFinalized,
+              st.pending > 0 else {
+            return nil
+        }
+        st.pending -= 1
+        st.inFlight += 1
+        sessions[id] = st
+        return id
+    }
+
+    /// Marks one claimed render complete strictly inside its owning `sessionID`.
+    /// Returns `true` ONLY when the frame should be appended to the active session's frame list.
+    @discardableResult
+    public func completeRender(sessionID: UUID, succeeded: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var st = sessions[sessionID] else { return false }
+        st.inFlight = max(0, st.inFlight - 1)
+        let shouldAccept = succeeded && st.isOpen && !st.isFinalized && activeSessionID == sessionID && st.accepted < st.maxFrames
+        if shouldAccept {
+            st.accepted += 1
+        }
+        sessions[sessionID] = st
+        pruneIfDoneLocked(id: sessionID)
+        return shouldAccept
+    }
+
+    /// Closes and finalizes a session idempotently. Returns `true` AT MOST ONCE per session.
+    @discardableResult
+    public func finalizeSession(sessionID: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var st = sessions[sessionID], !st.isFinalized else { return false }
+        st.isOpen = false
+        st.pending = 0
+        st.isFinalized = true
+        sessions[sessionID] = st
+        if activeSessionID == sessionID {
+            activeSessionID = nil
+        }
+        pruneIfDoneLocked(id: sessionID)
+        return true
+    }
+
+    public func snapshot(sessionID: UUID) -> SessionSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let st = sessions[sessionID] else { return nil }
+        return SessionSnapshot(
+            sessionID: sessionID,
+            maxFrames: st.maxFrames,
+            pending: st.pending,
+            inFlight: st.inFlight,
+            accepted: st.accepted,
+            isOpen: st.isOpen,
+            isFinalized: st.isFinalized
+        )
+    }
+
+    public var trackedSessionCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions.count
+    }
+
+    private func pruneIfDoneLocked(id: UUID) {
+        guard let st = sessions[id], !st.isOpen, st.pending == 0, st.inFlight == 0 else { return }
+        sessions.removeValue(forKey: id)
+    }
+}
+
+// MARK: - 3. Thread-Safe Camera Callback Registry (No `nonisolated(unsafe)` & Lock-Free Invocation)
+
+public enum IGSessionLifecycleEvent: Equatable, Sendable {
+    case interrupted(String)
+    case interruptionEnded
+    case runtimeError(String)
+}
+
+/// Synchronizes callback registration, replacement, clearing, and real-time invocation across queues.
+/// Always copies closure references under `NSLock` and invokes them OUTSIDE the lock to prevent deadlocks.
+public final class IGCameraCallbackRegistry: @unchecked Sendable {
+    public typealias VideoHandler = (CVPixelBuffer, CMTime) -> Void
+    public typealias AudioHandler = (CMSampleBuffer) -> Void
+    public typealias DepthHandler = (AVDepthData, CMTime) -> Void
+    public typealias LifecycleHandler = (IGSessionLifecycleEvent) -> Void
+
+    private let lock = NSLock()
+    private var videoFrameHandler: VideoHandler?
+    private var rawVideoSampleHandler: VideoHandler?
+    private var audioSampleHandler: AudioHandler?
+    private var depthFrameHandler: DepthHandler?
+    private var lifecycleHandler: LifecycleHandler?
+
+    public init() {}
+
+    public func setVideoFrameHandler(_ handler: VideoHandler?) {
+        lock.lock(); videoFrameHandler = handler; lock.unlock()
+    }
+
+    public func setRawVideoSampleHandler(_ handler: VideoHandler?) {
+        lock.lock(); rawVideoSampleHandler = handler; lock.unlock()
+    }
+
+    public func setAudioSampleHandler(_ handler: AudioHandler?) {
+        lock.lock(); audioSampleHandler = handler; lock.unlock()
+    }
+
+    public func setDepthFrameHandler(_ handler: DepthHandler?) {
+        lock.lock(); depthFrameHandler = handler; lock.unlock()
+    }
+
+    public func setLifecycleHandler(_ handler: LifecycleHandler?) {
+        lock.lock(); lifecycleHandler = handler; lock.unlock()
+    }
+
+    public func clearAll() {
+        lock.lock()
+        videoFrameHandler = nil
+        rawVideoSampleHandler = nil
+        audioSampleHandler = nil
+        depthFrameHandler = nil
+        lifecycleHandler = nil
+        lock.unlock()
+    }
+
+    public func invokeVideoFrame(_ buffer: CVPixelBuffer, pts: CMTime) {
+        lock.lock()
+        let cb = videoFrameHandler
+        lock.unlock()
+        cb?(buffer, pts)
+    }
+
+    public func invokeRawVideoSample(_ buffer: CVPixelBuffer, pts: CMTime) {
+        lock.lock()
+        let cb = rawVideoSampleHandler
+        lock.unlock()
+        cb?(buffer, pts)
+    }
+
+    public func invokeAudioSample(_ sample: CMSampleBuffer) {
+        lock.lock()
+        let cb = audioSampleHandler
+        lock.unlock()
+        cb?(sample)
+    }
+
+    public func invokeDepthFrame(_ depth: AVDepthData, pts: CMTime) {
+        lock.lock()
+        let cb = depthFrameHandler
+        lock.unlock()
+        cb?(depth, pts)
+    }
+
+    public func invokeLifecycleEvent(_ event: IGSessionLifecycleEvent) {
+        lock.lock()
+        let cb = lifecycleHandler
+        lock.unlock()
+        cb?(event)
+    }
+}
+
+// MARK: - 4. Security-Scoped External Storage Access Manager (Strict Failure & Balanced Ownership)
+
+public struct IGExternalStorageResolution: Equatable, Sendable {
+    public let url: URL?
+    public let refreshedBookmark: Data?
+    public let warning: String?
+    public let usedExternal: Bool
+}
+
+/// Manages balanced `startAccessingSecurityScopedResource` / `stopAccessingSecurityScopedResource`
+/// ownership with injectable hooks so stale bookmarks, revoked access, deleted folders, and
+/// repeated resolutions can all be unit-tested deterministically.
+public final class IGExternalStorageAccess {
+    public typealias ResolveBookmark = (Data) -> (url: URL, isStale: Bool)?
+    public typealias CreateBookmark = (URL) throws -> Data
+    public typealias StartAccess = (URL) -> Bool
+    public typealias StopAccess = (URL) -> Void
+    public typealias CheckWritable = (URL) -> Bool
+
+    private let resolveBookmark: ResolveBookmark
+    private let createBookmark: CreateBookmark
+    private let startAccess: StartAccess
+    private let stopAccess: StopAccess
+    private let isWritable: CheckWritable
+    private var activeURL: URL? = nil
+    private var activeRequiresStop: Bool = false
+
+    public init(
+        resolveBookmark: @escaping ResolveBookmark = { data in
+            var stale = false
+            guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+                return nil
+            }
+            return (url, stale)
+        },
+        createBookmark: @escaping CreateBookmark = { url in
+            try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        },
+        startAccess: @escaping StartAccess = { url in
+            url.startAccessingSecurityScopedResource()
+        },
+        stopAccess: @escaping StopAccess = { url in
+            url.stopAccessingSecurityScopedResource()
+        },
+        isWritable: @escaping CheckWritable = { url in
+            FileManager.default.isWritableFile(atPath: url.path)
+        }
+    ) {
+        self.resolveBookmark = resolveBookmark
+        self.createBookmark = createBookmark
+        self.startAccess = startAccess
+        self.stopAccess = stopAccess
+        self.isWritable = isWritable
+    }
+
+    deinit {
+        releaseAccess()
+    }
+
+    public func releaseAccess() {
+        if let prev = activeURL, activeRequiresStop {
+            stopAccess(prev)
+        }
+        activeURL = nil
+        activeRequiresStop = false
+    }
+
+    public func selectFolder(_ url: URL) throws -> Data {
+        let same = (activeURL?.standardizedFileURL == url.standardizedFileURL)
+        if !same {
+            let started = startAccess(url)
+            guard started else {
+                throw NSError(
+                    domain: "com.mindgrind.igcam.storage",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Permission denied for selected folder."]
+                )
+            }
+            releaseAccess()
+            activeURL = url
+            activeRequiresStop = true
+        }
+        guard isWritable(url) else {
+            releaseAccess()
+            throw NSError(
+                domain: "com.mindgrind.igcam.storage",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Selected folder is not writable."]
+            )
+        }
+        do {
+            return try createBookmark(url)
+        } catch {
+            releaseAccess()
+            throw error
+        }
+    }
+
+    public func resolve(enabled: Bool, bookmarkData: Data?, fallbackPath: String?) -> IGExternalStorageResolution {
+        guard enabled else {
+            releaseAccess()
+            return IGExternalStorageResolution(url: nil, refreshedBookmark: nil, warning: nil, usedExternal: false)
+        }
+
+        if let bookmarkData {
+            guard let resolved = resolveBookmark(bookmarkData) else {
+                releaseAccess()
+                return IGExternalStorageResolution(
+                    url: nil,
+                    refreshedBookmark: nil,
+                    warning: "External folder bookmark expired or moved; falling back to internal storage.",
+                    usedExternal: false
+                )
+            }
+
+            let target = resolved.url
+            let alreadyActive = (activeURL?.standardizedFileURL == target.standardizedFileURL)
+            if !alreadyActive {
+                guard startAccess(target) else {
+                    releaseAccess()
+                    return IGExternalStorageResolution(
+                        url: nil,
+                        refreshedBookmark: nil,
+                        warning: "External folder permission revoked; re-select folder. Saving internally.",
+                        usedExternal: false
+                    )
+                }
+                releaseAccess()
+                activeURL = target
+                activeRequiresStop = true
+            }
+
+            guard isWritable(target) else {
+                releaseAccess()
+                return IGExternalStorageResolution(
+                    url: nil,
+                    refreshedBookmark: nil,
+                    warning: "External folder was deleted or is read-only; saving internally.",
+                    usedExternal: false
+                )
+            }
+
+            let refreshed = resolved.isStale ? (try? createBookmark(target)) : nil
+            return IGExternalStorageResolution(url: target, refreshedBookmark: refreshed, warning: nil, usedExternal: true)
+        }
+
+        if let path = fallbackPath {
+            let url = URL(fileURLWithPath: path)
+            if isWritable(url) {
+                return IGExternalStorageResolution(url: url, refreshedBookmark: nil, warning: nil, usedExternal: true)
+            }
+            return IGExternalStorageResolution(
+                url: nil,
+                refreshedBookmark: nil,
+                warning: "Saved external folder is unavailable; re-select folder. Saving internally.",
+                usedExternal: false
+            )
+        }
+
+        return IGExternalStorageResolution(
+            url: nil,
+            refreshedBookmark: nil,
+            warning: "No external folder selected; saving internally.",
+            usedExternal: false
+        )
+    }
+}
+
+// MARK: - 5. Video Backpressure, PTS Continuity & Drop Telemetry Tracker
+
+public struct IGVideoBackpressureSnapshot: Equatable, Sendable {
+    public var requestedFPS: Int = 30
+    public var effectiveVideoFPS: Double = 0.0
+    public var videoFramesAppended: Int = 0
+    public var videoFramesDroppedWriterBusy: Int = 0
+    public var videoFramesDroppedOutOfOrder: Int = 0
+    public var videoFramesDroppedBakeQueueFull: Int = 0
+    public var audioSamplesAppended: Int = 0
+    public var audioSamplesDroppedWriterBusy: Int = 0
+    public var audioSamplesDroppedOutOfOrder: Int = 0
+    public var totalVideoDrops: Int {
+        videoFramesDroppedWriterBusy + videoFramesDroppedOutOfOrder + videoFramesDroppedBakeQueueFull
+    }
+    public var totalAudioDrops: Int {
+        audioSamplesDroppedWriterBusy + audioSamplesDroppedOutOfOrder
+    }
+
+    public init() {}
+}
+
+public final class IGVideoBackpressureTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stats = IGVideoBackpressureSnapshot()
+    private var firstVideoPTS: CMTime?
+    private var lastVideoPTS: CMTime?
+    private var lastAudioPTS: CMTime?
+
+    public init() {}
+
+    public func reset(requestedFPS: Int) {
+        lock.lock()
+        var fresh = IGVideoBackpressureSnapshot()
+        fresh.requestedFPS = requestedFPS
+        stats = fresh
+        firstVideoPTS = nil
+        lastVideoPTS = nil
+        lastAudioPTS = nil
+        lock.unlock()
+    }
+
+    /// Validates strictly monotonic video presentation timestamps (rejects non-numeric or backwards frames).
+    public func acceptVideoTimestamp(_ pts: CMTime) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard pts.isNumeric && pts.isValid else {
+            stats.videoFramesDroppedOutOfOrder += 1
+            return false
+        }
+        if let prev = lastVideoPTS, CMTimeCompare(pts, prev) <= 0 {
+            stats.videoFramesDroppedOutOfOrder += 1
+            return false
+        }
+        return true
+    }
+
+    public func recordVideoAppended(pts: CMTime) {
+        lock.lock()
+        stats.videoFramesAppended += 1
+        if firstVideoPTS == nil { firstVideoPTS = pts }
+        lastVideoPTS = pts
+        if let start = firstVideoPTS {
+            let span = CMTimeGetSeconds(CMTimeSubtract(pts, start))
+            if span > 0.05 {
+                stats.effectiveVideoFPS = Double(max(1, stats.videoFramesAppended - 1)) / span
+            }
+        }
+        lock.unlock()
+    }
+
+    public func recordVideoWriterBusyDrop() {
+        lock.lock(); stats.videoFramesDroppedWriterBusy += 1; lock.unlock()
+    }
+
+    public func recordBakeQueueFullDrop() {
+        lock.lock(); stats.videoFramesDroppedBakeQueueFull += 1; lock.unlock()
+    }
+
+    public func acceptAudioTimestamp(_ pts: CMTime) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard pts.isNumeric && pts.isValid else {
+            stats.audioSamplesDroppedOutOfOrder += 1
+            return false
+        }
+        if let prev = lastAudioPTS, CMTimeCompare(pts, prev) < 0 {
+            stats.audioSamplesDroppedOutOfOrder += 1
+            return false
+        }
+        return true
+    }
+
+    public func recordAudioAppended(pts: CMTime) {
+        lock.lock(); stats.audioSamplesAppended += 1; lastAudioPTS = pts; lock.unlock()
+    }
+
+    public func recordAudioWriterBusyDrop() {
+        lock.lock(); stats.audioSamplesDroppedWriterBusy += 1; lock.unlock()
+    }
+
+    public func snapshot() -> IGVideoBackpressureSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return stats
+    }
+}

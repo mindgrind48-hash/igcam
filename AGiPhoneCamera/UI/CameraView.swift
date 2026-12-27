@@ -216,11 +216,22 @@ public struct CameraView: View {
                                 .padding(.horizontal, 8).padding(.vertical, 3)
                                 .agGlassPill()
                             if appState.videoEngine.isRecording {
-                                Label(formatDuration(appState.videoEngine.recordedDurationSeconds), systemImage: "record.circle.fill")
-                                    .font(AGTheme.readoutFont(size: 11, weight: .bold))
-                                    .foregroundStyle(AGTheme.danger)
-                                    .padding(.horizontal, 8).padding(.vertical, 3)
-                                    .background(Color.black.opacity(0.7), in: Capsule())
+                                let stats = appState.videoEngine.recordingStats
+                                let actualFPS = stats.effectiveVideoFPS > 0.5 ? String(format: " · %.0ffps", stats.effectiveVideoFPS) : ""
+                                HStack(spacing: 4) {
+                                    Label(formatDuration(appState.videoEngine.recordedDurationSeconds) + actualFPS, systemImage: "record.circle.fill")
+                                        .font(AGTheme.readoutFont(size: 11, weight: .bold))
+                                        .foregroundStyle(AGTheme.danger)
+                                    if stats.totalVideoDrops + stats.totalAudioDrops > 0 {
+                                        Text("DROP \(stats.totalVideoDrops)v/\(stats.totalAudioDrops)a")
+                                            .font(AGTheme.readoutFont(size: 9, weight: .bold))
+                                            .foregroundStyle(.black)
+                                            .padding(.horizontal, 5).padding(.vertical, 2)
+                                            .background(AGTheme.danger, in: Capsule())
+                                    }
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(Color.black.opacity(0.75), in: Capsule())
                             }
                             if let toast = appState.statusToast {
                                 Text(toast)
@@ -299,8 +310,8 @@ public struct CameraView: View {
             .animation(.spring(response: 0.30, dampingFraction: 0.84), value: appState.activeDrawer)
             .animation(.easeOut(duration: 0.2), value: appState.statusToast)
         }
-        .onAppear { appState.onAppear() }
-        .onDisappear { appState.onDisappear() }
+        .onAppear { appState.onCameraViewAppear() }
+        .onDisappear { appState.onCameraViewDisappear() }
         .onChange(of: appState.showingLibrary) { _, _ in appState.syncSubsystemPowerStates() }
         .onChange(of: appState.showingSettings) { _, _ in appState.syncSubsystemPowerStates() }
         .onChange(of: appState.showingLUTStudio) { _, _ in appState.syncSubsystemPowerStates() }
@@ -309,12 +320,7 @@ public struct CameraView: View {
             if !isPinchingZoom { baseZoomFactor = z }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
-                appState.syncSubsystemPowerStates()
-            } else if !appState.isCaptureSessionBusy {
-                camera.setSuspendedForOverlay(true)
-                appState.motion.stop()
-            }
+            appState.handleScenePhase(phase)
         }
         .sheet(isPresented: $appState.showingLibrary) { AGLibraryView() }
         .sheet(isPresented: $appState.showingSettings) { AGSettingsView() }
@@ -560,7 +566,17 @@ public struct CameraView: View {
 
                 Spacer()
 
-                if appState.selectedMode == .panorama && appState.isPanoramaCapturing {
+                if appState.activeCaptureOperation == .focusStack {
+                    Button {
+                        appState.cancelFocusStack()
+                    } label: {
+                        Text("CANCEL")
+                            .font(AGTheme.readoutFont(size: 11, weight: .bold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(AGTheme.danger, in: Capsule())
+                    }
+                } else if appState.selectedMode == .panorama && appState.isPanoramaCapturing {
                     Button {
                         appState.addPanoramaSampleFrame()
                     } label: {

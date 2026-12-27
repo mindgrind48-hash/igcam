@@ -1,6 +1,7 @@
 import Foundation
 import Photos
 import UIKit
+import ImageIO
 import Combine
 
 public struct AGVaultItem: Identifiable, Codable, Equatable, Sendable {
@@ -70,10 +71,14 @@ public final class AGPhotoLibraryEngine: ObservableObject {
         let origName = "\(id.uuidString)_orig.\(rawData != nil && rawData == originalData ? "dng" : ext)"
         let rawName: String? = rawData != nil ? "\(id.uuidString).dng" : nil
 
-        try? renderedData.write(to: vaultDirectory.appendingPathComponent(fileName), options: .atomic)
-        try? originalData.write(to: vaultDirectory.appendingPathComponent(origName), options: .atomic)
-        if let rawData, let rawName {
-            try? rawData.write(to: vaultDirectory.appendingPathComponent(rawName), options: .atomic)
+        do {
+            try renderedData.write(to: vaultDirectory.appendingPathComponent(fileName), options: .atomic)
+            try originalData.write(to: vaultDirectory.appendingPathComponent(origName), options: .atomic)
+            if let rawData, let rawName {
+                try rawData.write(to: vaultDirectory.appendingPathComponent(rawName), options: .atomic)
+            }
+        } catch {
+            AGLogger.library.error("Failed persisting vault capture \(fileName): \(error.localizedDescription)")
         }
 
         // Write JSON sidecar alongside original for portable non-destructive editing
@@ -116,7 +121,7 @@ public final class AGPhotoLibraryEngine: ObservableObject {
 
         items.insert(item, at: 0)
         persistIndex()
-        latestThumbnail = UIImage(data: renderedData) ?? loadThumbnail(for: item)
+        latestThumbnail = Self.downsampleThumbnail(from: renderedData, maxPixelSize: 220) ?? loadThumbnail(for: item, maxDimension: 220)
         return item
     }
 
@@ -144,14 +149,31 @@ public final class AGPhotoLibraryEngine: ObservableObject {
         item.rawFileName.map { vaultDirectory.appendingPathComponent($0) }
     }
 
+    /// Fast low-memory thumbnail decoder using `CGImageSourceCreateThumbnailAtIndex`
+    /// so saving or browsing 48MP photos never decodes the full bitmap onto `@MainActor`.
+    public static func downsampleThumbnail(from data: Data, maxPixelSize: Int = 220) -> UIImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+
     public func loadThumbnail(for item: AGVaultItem, maxDimension: CGFloat = 420) -> UIImage? {
         let url = urlForRendered(item)
-        guard let img = UIImage(contentsOfFile: url.path) else { return nil }
-        let scale = min(1.0, maxDimension / max(img.size.width, img.size.height))
-        if scale >= 1.0 { return img }
-        let newSize = CGSize(width: img.size.width * scale, height: img.size.height * scale)
-        let renderer = UIGraphicsImageRenderer(size: newSize)
-        return renderer.image { _ in img.draw(in: CGRect(origin: .zero, size: newSize)) }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: Int(max(64, maxDimension.rounded()))
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
     }
 
     public func updateRating(id: UUID, rating: Int) {

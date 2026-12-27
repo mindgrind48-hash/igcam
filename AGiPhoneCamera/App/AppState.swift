@@ -34,6 +34,7 @@ public final class AppState: ObservableObject {
     @Published public var showingSettings = false
     @Published public var showingLUTStudio = false
     @Published public var isBeforeAfterComparing = false
+    @Published public private(set) var activeCaptureOperation: IGCaptureOperation = .idle
     @Published public var isCapturing = false
     @Published public var isLongExposureActive = false
     @Published public var longExposureProgress: Double = 0.0
@@ -51,11 +52,13 @@ public final class AppState: ObservableObject {
     @Published public var lastTopShotNote: String? = nil
     @Published public var lastFrontResolutionNote: String? = nil
     @Published public var lastStyles3Status: String? = nil
+    @Published public private(set) var isCameraViewVisible = false
 
     private struct PipelineStateSnapshot {
         var isPreviewBusy = false
         var isVisionBusy = false
         var pendingVideoBakeFrames = 0
+        var lastBakeDropLogTime: CFAbsoluteTime = 0
         var lastVisionTimestamp: CFAbsoluteTime = 0
         var latestConfig: AGRenderConfiguration = .stockDefault
         var latestThermal: ProcessInfo.ThermalState = .nominal
@@ -71,9 +74,6 @@ public final class AppState: ObservableObject {
         var longExpInterval: Double = 0.25
         var astroInterval: Double = 0.65
         var activeStackToken: UUID? = nil
-        var activePanoToken: UUID? = nil
-        var pendingPanoCount = 0
-        var inFlightPanoRenders = 0
         var lastStackCaptureTime: CFAbsoluteTime = 0
     }
 
@@ -82,10 +82,11 @@ public final class AppState: ObservableObject {
     private let videoBakeQueue = DispatchQueue(label: "com.mindgrind.igcam.videobake", qos: .userInitiated)
     private let stateLock = NSLock()
     private var pipelineState = PipelineStateSnapshot()
+    private let panoramaTracker = IGPanoramaSessionTracker()
     private var configCancellables: Set<AnyCancellable> = []
 
     private static let maxPanoramaFrames = 12
-    private static let maxPendingVideoBakeFrames = 3
+    private static let maxPendingVideoBakeFrames = 4
     private var longExposureFrames: [CIImage] = []
     private var longExposureStart: Date?
     private var longExposureToken: UUID?
@@ -93,9 +94,9 @@ public final class AppState: ObservableObject {
     private var astroStart: Date?
     private var astroToken: UUID?
     private var panoramaFrames: [CIImage] = []
-    private var panoramaToken: UUID?
+    private var activePanoramaSessionID: UUID?
+    private var focusStackTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
-    private var latestRawPixelBuffer: CVPixelBuffer?
 
     private func withPipelineState<T>(_ body: (inout PipelineStateSnapshot) -> T) -> T {
         stateLock.lock()
@@ -120,6 +121,11 @@ public final class AppState: ObservableObject {
     }
 
     public func onAppear() {
+        onCameraViewAppear()
+    }
+
+    public func onCameraViewAppear() {
+        isCameraViewVisible = true
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         syncSubsystemPowerStates()
         Task {
@@ -131,6 +137,61 @@ public final class AppState: ObservableObject {
                     showToast(warn)
                 }
             }
+        }
+    }
+
+    /// Separates view visibility from `AVCaptureSession` ownership:
+    /// pausing UI-only work (motion/histogram) on disappear NEVER kills an active video recording or stack!
+    public func onCameraViewDisappear() {
+        isCameraViewVisible = false
+        motion.stop()
+        camera.isHistogramEnabled = false
+        if !isCaptureSessionBusy {
+            camera.isLiveFrameProcessingEnabled = false
+            camera.stopSession()
+        } else {
+            syncSubsystemPowerStates()
+        }
+    }
+
+    public func handleScenePhase(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            syncSubsystemPowerStates()
+            if isCameraViewVisible && !camera.isRunning && !(showingLibrary || showingSettings || showingLUTStudio) {
+                camera.startSession()
+            }
+        case .background:
+            if videoEngine.isRecording {
+                finalizeActiveCaptureForInterruption(reason: "App moved to background · Saving recording")
+            } else if activeCaptureOperation == .focusStack {
+                cancelFocusStack()
+            } else if isLongExposureActive {
+                finalizeLongExposure()
+            } else if isAstroCapturing {
+                finalizeAstroCapture()
+            }
+            motion.stop()
+            camera.isHistogramEnabled = false
+            camera.isLiveFrameProcessingEnabled = false
+            camera.setSuspendedForOverlay(true)
+        case .inactive:
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    public func finalizeActiveCaptureForInterruption(reason: String) {
+        showToast(reason)
+        if videoEngine.isRecording {
+            stopActiveVideoRecording()
+        } else if activeCaptureOperation == .focusStack {
+            cancelFocusStack()
+        } else if isLongExposureActive {
+            finalizeLongExposure()
+        } else if isAstroCapturing {
+            finalizeAstroCapture()
         }
     }
 
@@ -149,21 +210,18 @@ public final class AppState: ObservableObject {
     }
 
     public func onDisappear() {
-        motion.stop()
-        camera.isLiveFrameProcessingEnabled = false
-        camera.isHistogramEnabled = false
-        camera.stopSession()
+        onCameraViewDisappear()
     }
 
     /// STRICT POWER & GPU GATE: Every module that is OFF consumes ZERO GPU/CPU/ISP/CoreMotion resources.
-    /// NEVER suspends `AVCaptureSession` during active video recording or multi-frame stacking!
+    /// NEVER suspends `AVCaptureSession` during any active capture operation!
     public func syncSubsystemPowerStates() {
         let overlayOpen = showingLibrary || showingSettings || showingLUTStudio
-        let hasActiveCapture = videoEngine.isRecording || videoEngine.isFinishing || isLongExposureActive || isAstroCapturing || isPanoramaCapturing
+        let hasActiveCapture = isCaptureSessionBusy
         camera.setSuspendedForOverlay(overlayOpen && !hasActiveCapture)
 
         // CoreMotion only runs when Horizon Level is toggled ON or in Astro mode (never on stock idle!)
-        if !overlayOpen && (settings.overlays.showLevel || selectedMode == .astro) {
+        if isCameraViewVisible && !overlayOpen && (settings.overlays.showLevel || selectedMode == .astro) {
             motion.start()
         } else {
             motion.stop()
@@ -173,8 +231,8 @@ public final class AppState: ObservableObject {
         let needsDepth = !overlayOpen && (selectedMode == .portrait || settings.renderConfig.portrait.isEnabled)
         camera.setDepthStreamEnabled(needsDepth)
 
-        // CPU Histogram YUV scan only runs when Histogram toggle is ON
-        camera.isHistogramEnabled = !overlayOpen && settings.overlays.showHistogram
+        // CPU Histogram YUV scan only runs when Histogram toggle is ON and viewfinder is visible
+        camera.isHistogramEnabled = isCameraViewVisible && !overlayOpen && settings.overlays.showHistogram
 
         // Live GPU preview frame pipeline ONLY runs when preview effects, overlays, stacking, or baked video effects need pixels!
         // Opening Settings/LUT sheet mid-recording MUST NOT freeze video or drop audio/video sync!
@@ -195,7 +253,6 @@ public final class AppState: ObservableObject {
         let astroActive = isAstroCapturing
         let recActive = videoEngine.isRecording
         let activeTok = astroActive ? astroToken : (leActive ? longExposureToken : nil)
-        let panoTok = isPanoramaCapturing ? panoramaToken : nil
 
         withPipelineState { st in
             st.activeLiveCaptureStacking = leActive || astroActive
@@ -204,7 +261,6 @@ public final class AppState: ObservableObject {
             st.longExpInterval = longExpInt
             st.astroInterval = astroInt
             st.activeStackToken = activeTok
-            st.activePanoToken = panoTok
             st.activeVideoRecording = recActive
             st.activeBakeVideoEffects = bakeEffectsToVideo
             st.videoLiveBeautyEnabled = beautyVideoOn
@@ -232,53 +288,106 @@ public final class AppState: ObservableObject {
             }
             .store(in: &configCancellables)
 
-        camera.onDepthFrame = { [weak self] depthData, _ in
+        videoEngine.onWriterFailure = { [weak self] msg in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.showToast("Recording error: \(msg)")
+                if self.videoEngine.isRecording {
+                    self.stopActiveVideoRecording()
+                }
+            }
+        }
+
+        camera.callbacks.setLifecycleHandler { [weak self] event in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch event {
+                case .interrupted(let reason):
+                    if self.isCaptureSessionBusy {
+                        self.finalizeActiveCaptureForInterruption(reason: "Interrupted: \(reason)")
+                    }
+                case .interruptionEnded:
+                    let overlayOpen = self.showingLibrary || self.showingSettings || self.showingLUTStudio
+                    if self.isCameraViewVisible && !overlayOpen && !self.camera.isRunning {
+                        self.camera.startSession()
+                    }
+                case .runtimeError(let err):
+                    if self.videoEngine.isRecording {
+                        self.finalizeActiveCaptureForInterruption(reason: "Camera error: \(err)")
+                    } else {
+                        self.showToast("Camera error: \(err)")
+                    }
+                }
+            }
+        }
+
+        camera.callbacks.setDepthFrameHandler { [weak self] depthData, _ in
             guard let self else { return }
             let depthImg = AGPortraitEngine.normalizedDisparityImage(from: depthData, targetSize: CGSize(width: 480, height: 640))
             self.withPipelineState { st in st.cachedDepthMap = depthImg }
         }
 
-        camera.onAudioSample = { [weak self] sample in
-            Task { @MainActor [weak self] in
-                guard let self, self.videoEngine.isRecording else { return }
-                self.videoEngine.appendAudioSample(sample)
-            }
+        camera.callbacks.setAudioSampleHandler { [weak self] sample in
+            guard let self else { return }
+            guard self.withPipelineState({ $0.activeVideoRecording }) else { return }
+            self.videoEngine.appendAudioSample(sample)
         }
 
-        camera.onRawVideoSample = { [weak self] pixelBuffer, pts in
+        camera.callbacks.setRawVideoSampleHandler { [weak self] pixelBuffer, pts in
             guard let self else { return }
             let shouldSend = self.withPipelineState { $0.activeVideoRecording && !$0.activeBakeVideoEffects }
             guard shouldSend else { return }
             self.videoEngine.appendVideoFrame(pixelBuffer, presentationTime: pts)
         }
 
-        camera.onVideoFrame = { [weak self] pixelBuffer, pts in
+        camera.callbacks.setVideoFrameHandler { [weak self] pixelBuffer, pts in
             guard let self else { return }
 
-            // Bounded FIFO queue (max 3 in-flight frames) for opt-in baked video effects so
-            // short 60fps processing bursts never drop frames while preventing runaway memory!
-            let bakeSnap = self.withPipelineState { st -> (config: AGRenderConfiguration, comparing: Bool, skinMask: CIImage?, depthMap: CIImage?, liveBeauty: Bool)? in
-                guard st.activeVideoRecording && st.activeBakeVideoEffects else { return nil }
-                guard st.pendingVideoBakeFrames < Self.maxPendingVideoBakeFrames else { return nil }
-                st.pendingVideoBakeFrames += 1
-                return (st.latestConfig, st.isBeforeAfter, st.cachedSkinMask, st.cachedDepthMap, st.videoLiveBeautyEnabled)
+            // Bounded FIFO queue (max 4 in-flight frames) for opt-in baked video effects;
+            // explicitly counts & logs any overflow drop instead of silently pretending full FPS!
+            enum BakeDecision {
+                case skip
+                case overflow
+                case enqueue(config: AGRenderConfiguration, comparing: Bool, skinMask: CIImage?, depthMap: CIImage?, liveBeauty: Bool)
             }
-            if let bake = bakeSnap {
+            var shouldLogDrop = false
+            let decision = self.withPipelineState { st -> BakeDecision in
+                guard st.activeVideoRecording && st.activeBakeVideoEffects else { return .skip }
+                guard st.pendingVideoBakeFrames < Self.maxPendingVideoBakeFrames else {
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - st.lastBakeDropLogTime >= 1.5 {
+                        st.lastBakeDropLogTime = now
+                        shouldLogDrop = true
+                    }
+                    return .overflow
+                }
+                st.pendingVideoBakeFrames += 1
+                return .enqueue(config: st.latestConfig, comparing: st.isBeforeAfter, skinMask: st.cachedSkinMask, depthMap: st.cachedDepthMap, liveBeauty: st.videoLiveBeautyEnabled)
+            }
+            switch decision {
+            case .skip:
+                break
+            case .overflow:
+                self.videoEngine.recordBakeQueueDrop()
+                if shouldLogDrop {
+                    AGLogger.video.warning("Baked video queue full (max \(Self.maxPendingVideoBakeFrames)); dropped frame to bound memory.")
+                }
+            case .enqueue(let cfgIn, let comparing, let skinMask, let depthMap, let liveBeauty):
                 self.videoBakeQueue.async { [weak self] in
                     guard let self else { return }
                     defer { self.withPipelineState { $0.pendingVideoBakeFrames = max(0, $0.pendingVideoBakeFrames - 1) } }
                     autoreleasepool {
                         let fullCI = CIImage(cvPixelBuffer: pixelBuffer)
-                        var cfg = bake.config
-                        if bake.liveBeauty && !cfg.beauty.isEnabled {
+                        var cfg = cfgIn
+                        if liveBeauty && !cfg.beauty.isEnabled {
                             cfg.beauty.apply(preset: .natural)
                         }
-                        let outCI = (!bake.comparing && cfg.hasAnyActiveProcessing)
+                        let outCI = (!comparing && cfg.hasAnyActiveProcessing)
                             ? self.pipeline.process(
                                 fullCI,
                                 configuration: cfg,
-                                skinMask: bake.skinMask,
-                                depthMap: bake.depthMap,
+                                skinMask: skinMask,
+                                depthMap: depthMap,
                                 isFinalCapture: false
                             )
                             : fullCI
@@ -304,31 +413,25 @@ public final class AppState: ObservableObject {
                     let fullCI = CIImage(cvPixelBuffer: pixelBuffer)
                     let fullMaxEdge = max(fullCI.extent.width, fullCI.extent.height)
 
-                    // Token-guarded counter-based Panorama frame grab (tracks in-flight renders & prevents cross-session leaks!)
-                    let panoReq = self.withPipelineState { st -> UUID? in
-                        guard st.pendingPanoCount > 0, let tok = st.activePanoToken else { return nil }
-                        st.pendingPanoCount -= 1
-                        st.inFlightPanoRenders += 1
-                        return tok
-                    }
-                    if let panoTok = panoReq, fullMaxEdge > 0 {
-                        let pScale = min(1.0, 3840.0 / fullMaxEdge)
-                        let panoCI = pScale < 1.0 ? fullCI.transformed(by: CGAffineTransform(scaleX: pScale, y: pScale)) : fullCI
-                        if let cg = self.renderer.renderToCGImage(panoCI) {
-                            let ownedPano = CIImage(cgImage: cg)
+                    // Per-session Panorama accounting: late renders strictly affect ONLY their own sessionID!
+                    if let panoSessionID = self.panoramaTracker.claimPendingFrame() {
+                        var rendered: CIImage? = nil
+                        if fullMaxEdge > 0 {
+                            let pScale = min(1.0, 3840.0 / fullMaxEdge)
+                            let panoCI = pScale < 1.0 ? fullCI.transformed(by: CGAffineTransform(scaleX: pScale, y: pScale)) : fullCI
+                            if let cg = self.renderer.renderToCGImage(panoCI) {
+                                rendered = CIImage(cgImage: cg)
+                            }
+                        }
+                        let accepted = self.panoramaTracker.completeRender(sessionID: panoSessionID, succeeded: rendered != nil)
+                        if accepted, let ownedPano = rendered {
                             Task { @MainActor [weak self] in
-                                guard let self else { return }
-                                self.withPipelineState { $0.inFlightPanoRenders = max(0, $0.inFlightPanoRenders - 1) }
-                                guard self.isPanoramaCapturing, self.panoramaToken == panoTok, self.panoramaFrames.count < Self.maxPanoramaFrames else { return }
+                                guard let self, self.isPanoramaCapturing, self.activePanoramaSessionID == panoSessionID else { return }
                                 self.panoramaFrames.append(ownedPano)
                                 self.panoramaFramesCount = self.panoramaFrames.count
                                 AGHaptics.tick()
                             }
-                        } else {
-                            self.withPipelineState { $0.inFlightPanoRenders = max(0, $0.inFlightPanoRenders - 1) }
                         }
-                    } else if panoReq != nil {
-                        self.withPipelineState { $0.inFlightPanoRenders = max(0, $0.inFlightPanoRenders - 1) }
                     }
 
                     // Duration-spaced Long Exposure / Astro high-res frame grab tagged with unique session token
@@ -425,7 +528,7 @@ public final class AppState: ObservableObject {
     }
 
     public var isCaptureSessionBusy: Bool {
-        videoEngine.isRecording || videoEngine.isFinishing || isPanoramaCapturing || isLongExposureActive || isAstroCapturing
+        activeCaptureOperation.blocksCameraChanges || videoEngine.isRecording || videoEngine.isFinishing
     }
 
     public func switchMode(_ mode: AGCameraMode) {
@@ -474,10 +577,27 @@ public final class AppState: ObservableObject {
     // MARK: Primary Shutter Action
 
     public func triggerShutter() {
-        // Always prioritize stopping an active recording regardless of mode state!
-        if videoEngine.isRecording {
+        // Always prioritize stopping/cancelling active operations regardless of selectedMode!
+        switch activeCaptureOperation {
+        case .videoRecording:
             toggleVideoRecording()
             return
+        case .focusStack:
+            cancelFocusStack()
+            return
+        case .longExposure:
+            toggleLongExposureCapture()
+            return
+        case .astro:
+            toggleAstroCapture()
+            return
+        case .panorama:
+            togglePanoramaCapture()
+            return
+        case .stillCapture, .videoFinishing:
+            return
+        case .idle:
+            break
         }
         switch selectedMode {
         case .video:
@@ -494,7 +614,8 @@ public final class AppState: ObservableObject {
     }
 
     public func performStillCapture() async {
-        guard !isCapturing else { return }
+        guard activeCaptureOperation == .idle else { return }
+        activeCaptureOperation = .stillCapture
         if settings.timerSeconds > 0 {
             for sec in stride(from: settings.timerSeconds, through: 1, by: -1) {
                 countdownRemaining = sec
@@ -506,7 +627,12 @@ public final class AppState: ObservableObject {
 
         isCapturing = true
         AGHaptics.shutter()
-        defer { isCapturing = false }
+        defer {
+            isCapturing = false
+            if activeCaptureOperation == .stillCapture {
+                activeCaptureOperation = .idle
+            }
+        }
 
         do {
             // Single centralized capture configuration shared across capture, processing, and saving
@@ -781,36 +907,70 @@ public final class AppState: ObservableObject {
     // MARK: Focus Bracketing & Stacking
 
     public func performFocusStackCapture() async {
-        guard !isCapturing else { return }
+        guard activeCaptureOperation == .idle else {
+            showToast("Wait for current capture to finish.")
+            return
+        }
+        activeCaptureOperation = .focusStack
         isCapturing = true
         showToast("Capturing \(settings.focusBracketCount) focus frames...")
-        defer { isCapturing = false }
+        let steps = settings.focusBracketCount
+        let lensName = camera.activePhysicalCameraName
+        let recipe = settings.renderConfig
 
-        do {
-            let frames = try await captureEngine.captureFocusBracket(cameraEngine: camera, steps: settings.focusBracketCount)
-            let ciFrames = frames.compactMap { $0.processedData.flatMap { CIImage(data: $0) } }
-            guard ciFrames.count >= 2, let stacked = panoramaEngine.focusStack(ciFrames) else {
-                showToast("Focus stacking needs at least 2 sharp frames.")
-                return
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.focusStackTask = nil
+                self.isCapturing = false
+                if self.activeCaptureOperation == .focusStack {
+                    self.activeCaptureOperation = .idle
+                }
             }
-            guard let cg = renderer.renderToCGImage(stacked.image),
-                  let data = AGCaptureEngine.encodeImage(cg, as: .heif) else { return }
-            _ = await library.saveCapture(
-                renderedData: data,
-                originalData: data,
-                rawData: nil,
-                format: .heif,
-                livePhotoMovieURL: nil,
-                lensLabel: camera.activePhysicalCameraName,
-                metadata: nil,
-                recipe: settings.renderConfig,
-                groupLabel: "Focus Stack (\(stacked.sourceFrameCount))"
-            )
-            showToast("Focus stack saved (\(stacked.sourceFrameCount) frames)")
-            AGHaptics.success()
-        } catch {
-            showToast("Focus stack failed: \(error.localizedDescription)")
+            do {
+                let frames = try await self.captureEngine.captureFocusBracket(cameraEngine: self.camera, steps: steps)
+                let ciFrames = frames.compactMap { $0.processedData.flatMap { CIImage(data: $0) } }
+                guard ciFrames.count >= 2 else {
+                    self.showToast("Focus stacking needs at least 2 sharp frames.")
+                    return
+                }
+                let encoded = await Task.detached(priority: .userInitiated) { [panoramaEngine = self.panoramaEngine, renderer = self.renderer] () -> (data: Data, count: Int)? in
+                    guard let stacked = panoramaEngine.focusStack(ciFrames),
+                          let cg = renderer.renderToCGImage(stacked.image),
+                          let data = AGCaptureEngine.encodeImage(cg, as: .heif) else { return nil }
+                    return (data, stacked.sourceFrameCount)
+                }.value
+                guard let encoded else {
+                    self.showToast("Focus stacking failed.")
+                    return
+                }
+                _ = await self.library.saveCapture(
+                    renderedData: encoded.data,
+                    originalData: encoded.data,
+                    rawData: nil,
+                    format: .heif,
+                    livePhotoMovieURL: nil,
+                    lensLabel: lensName,
+                    metadata: nil,
+                    recipe: recipe,
+                    groupLabel: "Focus Stack (\(encoded.count))"
+                )
+                self.showToast("Focus stack saved (\(encoded.count) frames)")
+                AGHaptics.success()
+            } catch is CancellationError {
+                self.showToast("Focus stack cancelled · AF restored")
+            } catch {
+                self.showToast("Focus stack failed: \(error.localizedDescription)")
+            }
         }
+        focusStackTask = task
+        await task.value
+    }
+
+    public func cancelFocusStack() {
+        guard activeCaptureOperation == .focusStack else { return }
+        focusStackTask?.cancel()
+        showToast("Cancelling focus stack…")
     }
 
     // MARK: Long Exposure (Computational Multi-Frame Stack)
@@ -819,11 +979,13 @@ public final class AppState: ObservableObject {
         if isLongExposureActive {
             finalizeLongExposure()
         } else {
+            guard activeCaptureOperation == .idle else { return }
             longExposureFrames.removeAll()
             longExposureStart = Date()
             longExposureToken = UUID()
             longExposureProgress = 0.0
             isLongExposureActive = true
+            activeCaptureOperation = .longExposure
             syncSubsystemPowerStates()
             AGHaptics.detent()
             showToast("Stacking \(settings.longExposureMode.rawValue) (\(Int(settings.longExposureDurationSeconds))s)")
@@ -846,6 +1008,7 @@ public final class AppState: ObservableObject {
     private func finalizeLongExposure() {
         guard isLongExposureActive else { return }
         isLongExposureActive = false
+        if activeCaptureOperation == .longExposure { activeCaptureOperation = .idle }
         longExposureStart = nil
         longExposureToken = nil
         syncSubsystemPowerStates()
@@ -889,12 +1052,14 @@ public final class AppState: ObservableObject {
         if isAstroCapturing {
             finalizeAstroCapture()
         } else {
+            guard activeCaptureOperation == .idle else { return }
             astroFrames.removeAll()
             astroFramesCount = 0
             astroProgress = 0.0
             astroStart = Date()
             astroToken = UUID()
             isAstroCapturing = true
+            activeCaptureOperation = .astro
             syncSubsystemPowerStates()
             AGHaptics.detent()
             showToast("Astrophotography stacking (\(Int(settings.astroMaxSeconds))s)")
@@ -918,6 +1083,7 @@ public final class AppState: ObservableObject {
     private func finalizeAstroCapture() {
         guard isAstroCapturing else { return }
         isAstroCapturing = false
+        if activeCaptureOperation == .astro { activeCaptureOperation = .idle }
         astroStart = nil
         astroToken = nil
         syncSubsystemPowerStates()
@@ -998,12 +1164,10 @@ public final class AppState: ObservableObject {
 
     public func togglePanoramaCapture() {
         if isPanoramaCapturing {
+            guard let sid = activePanoramaSessionID, panoramaTracker.finalizeSession(sessionID: sid) else { return }
+            activePanoramaSessionID = nil
             isPanoramaCapturing = false
-            panoramaToken = nil
-            withPipelineState {
-                $0.activePanoToken = nil
-                $0.pendingPanoCount = 0
-            }
+            if activeCaptureOperation == .panorama { activeCaptureOperation = .idle }
             syncSubsystemPowerStates()
             let frames = panoramaFrames
             let recipe = settings.renderConfig
@@ -1040,29 +1204,21 @@ public final class AppState: ObservableObject {
                 AGHaptics.success()
             }
         } else {
+            guard activeCaptureOperation == .idle else { return }
             panoramaFrames.removeAll()
-            let newTok = UUID()
-            panoramaToken = newTok
-            withPipelineState {
-                $0.activePanoToken = newTok
-                $0.pendingPanoCount = 0
-                $0.inFlightPanoRenders = 0
-            }
+            panoramaFramesCount = 0
+            let newID = panoramaTracker.beginSession(maxFrames: Self.maxPanoramaFrames)
+            activePanoramaSessionID = newID
             isPanoramaCapturing = true
+            activeCaptureOperation = .panorama
             syncSubsystemPowerStates()
             addPanoramaSampleFrame()
         }
     }
 
     public func addPanoramaSampleFrame() {
-        guard isPanoramaCapturing else { return }
-        let accepted = withPipelineState { st -> Bool in
-            let total = panoramaFrames.count + st.pendingPanoCount + st.inFlightPanoRenders
-            guard total < Self.maxPanoramaFrames else { return false }
-            st.pendingPanoCount += 1
-            return true
-        }
-        if !accepted {
+        guard isPanoramaCapturing, let sid = activePanoramaSessionID else { return }
+        if !panoramaTracker.requestFrame(sessionID: sid) {
             showToast("Panorama max \(Self.maxPanoramaFrames) frames reached.")
         }
     }
@@ -1075,28 +1231,39 @@ public final class AppState: ObservableObject {
 
     // MARK: Video
 
+    private func stopActiveVideoRecording() {
+        guard videoEngine.isRecording else { return }
+        activeCaptureOperation = .videoFinishing
+        withPipelineState { $0.activeVideoRecording = false }
+        Task {
+            await flushVideoBakeQueue()
+            let url = await videoEngine.stopRecording()
+            if activeCaptureOperation == .videoFinishing { activeCaptureOperation = .idle }
+            syncSubsystemPowerStates()
+            let stats = videoEngine.currentStats()
+            let dropSuffix = (stats.totalVideoDrops + stats.totalAudioDrops > 0)
+                ? " · \(stats.totalVideoDrops)v/\(stats.totalAudioDrops)a dropped"
+                : ""
+            if let url {
+                let ok = await library.saveVideoToPhotos(url: url)
+                showToast((ok ? "Video saved to Photos" : "Video saved locally: \(url.lastPathComponent)") + dropSuffix)
+            } else {
+                showToast(videoEngine.lastError ?? "Recording stopped with error.")
+            }
+        }
+    }
+
     public func toggleVideoRecording() {
         if videoEngine.isRecording {
-            Task {
-                // Stop accepting new frames into videoBakeQueue & drain already-queued baked frames before finalizing!
-                withPipelineState { $0.activeVideoRecording = false }
-                await flushVideoBakeQueue()
-                let url = await videoEngine.stopRecording()
-                syncSubsystemPowerStates()
-                if let url {
-                    let ok = await library.saveVideoToPhotos(url: url)
-                    showToast(ok ? "Video saved to Photos" : "Video saved locally: \(url.lastPathComponent)")
-                } else {
-                    showToast(videoEngine.lastError ?? "Recording stopped with error.")
-                }
-            }
+            stopActiveVideoRecording()
         } else {
-            guard !videoEngine.isFinishing && !camera.isConfiguringVideoFormat else {
-                showToast(camera.isConfiguringVideoFormat ? "Applying video format…" : "Finishing previous recording…")
+            guard activeCaptureOperation == .idle && !videoEngine.isFinishing && !camera.isConfiguringVideoFormat else {
+                showToast(camera.isConfiguringVideoFormat ? "Applying video format…" : "Finishing previous capture…")
                 return
             }
+            activeCaptureOperation = .videoRecording
             Task {
-                // Round-6 fix: confirm video format synchronously on sessionQueue BEFORE starting writer!
+                // Confirm video format synchronously on sessionQueue BEFORE starting writer!
                 let check = await camera.applyVideoColorProfileAndWait(
                     settings.videoColorProfile,
                     resolution: settings.videoResolution,
@@ -1104,6 +1271,7 @@ public final class AppState: ObservableObject {
                     stabilizationEnabled: settings.videoStabilizationEnabled
                 )
                 guard check.ok else {
+                    if activeCaptureOperation == .videoRecording { activeCaptureOperation = .idle }
                     showToast(check.warning ?? "Requested video format is unavailable.")
                     AGHaptics.error()
                     return
@@ -1125,6 +1293,9 @@ public final class AppState: ObservableObject {
                         portrait: isPortrait,
                         externalStorageDirectory: extResult.url
                     )
+                    if !videoEngine.isRecording {
+                        activeCaptureOperation = .idle
+                    }
                     syncSubsystemPowerStates()
                     if didPromote {
                         showToast("HEVC Main10 used for 10-bit \(settings.videoColorProfile.rawValue)")
@@ -1132,6 +1303,7 @@ public final class AppState: ObservableObject {
                         showToast("Recording \(settings.videoResolution.rawValue) \(settings.videoFPS)fps · \(settings.videoCodec.rawValue)")
                     }
                 } catch {
+                    if activeCaptureOperation == .videoRecording { activeCaptureOperation = .idle }
                     syncSubsystemPowerStates()
                     showToast("Video error: \(error.localizedDescription)")
                 }

@@ -1,6 +1,7 @@
 import XCTest
 import CoreImage
 import CoreMedia
+import ImageIO
 @testable import igcam
 
 final class IGCamTests: XCTestCase {
@@ -412,5 +413,207 @@ final class IGCamTests: XCTestCase {
         p.lightPreset = .none
         p.showDepthMap = true
         XCTAssertTrue(AGPortraitEngine.requiresSoftwareRender(for: p))
+    }
+
+    // MARK: - Round 7 Regression Tests
+
+    func testCaptureOperationBlocksCameraChangesAndFlagsCancellable() {
+        XCTAssertFalse(IGCaptureOperation.idle.blocksCameraChanges)
+        XCTAssertTrue(IGCaptureOperation.stillCapture.blocksCameraChanges)
+        XCTAssertTrue(IGCaptureOperation.focusStack.blocksCameraChanges)
+        XCTAssertTrue(IGCaptureOperation.longExposure.blocksCameraChanges)
+        XCTAssertTrue(IGCaptureOperation.astro.blocksCameraChanges)
+        XCTAssertTrue(IGCaptureOperation.panorama.blocksCameraChanges)
+        XCTAssertTrue(IGCaptureOperation.videoRecording.blocksCameraChanges)
+        XCTAssertTrue(IGCaptureOperation.videoFinishing.blocksCameraChanges)
+
+        XCTAssertTrue(IGCaptureOperation.focusStack.isCancellable)
+        XCTAssertTrue(IGCaptureOperation.videoRecording.isCancellable)
+        XCTAssertFalse(IGCaptureOperation.stillCapture.isCancellable)
+        XCTAssertFalse(IGCaptureOperation.videoFinishing.isCancellable)
+    }
+
+    func testPanoramaSessionTrackerIsolatesLateRendersAndFinalizesOnce() {
+        let tracker = IGPanoramaSessionTracker()
+        let s1 = tracker.beginSession(maxFrames: 2)
+        XCTAssertTrue(tracker.requestFrame(sessionID: s1))
+        XCTAssertTrue(tracker.requestFrame(sessionID: s1))
+        XCTAssertFalse(tracker.requestFrame(sessionID: s1))
+
+        XCTAssertEqual(tracker.claimPendingFrame(), s1)
+        XCTAssertEqual(tracker.claimPendingFrame(), s1)
+        XCTAssertNil(tracker.claimPendingFrame())
+
+        // Finalize session 1 (idempotent: returns true exactly once!)
+        XCTAssertTrue(tracker.finalizeSession(sessionID: s1))
+        XCTAssertFalse(tracker.finalizeSession(sessionID: s1))
+
+        // Start session 2 while both s1 renders are still in flight
+        let s2 = tracker.beginSession(maxFrames: 2)
+        XCTAssertTrue(tracker.requestFrame(sessionID: s2))
+        XCTAssertEqual(tracker.claimPendingFrame(), s2)
+
+        // Late s1 renders finish: rejected, s1 pruned, s2 inFlight untouched!
+        XCTAssertFalse(tracker.completeRender(sessionID: s1, succeeded: true))
+        XCTAssertFalse(tracker.completeRender(sessionID: s1, succeeded: true))
+        XCTAssertEqual(tracker.snapshot(sessionID: s2)?.inFlight, 1)
+        XCTAssertEqual(tracker.snapshot(sessionID: s2)?.accepted, 0)
+        XCTAssertNil(tracker.snapshot(sessionID: s1))
+
+        // Completing s2 render accepts frame cleanly
+        XCTAssertTrue(tracker.completeRender(sessionID: s2, succeeded: true))
+        XCTAssertEqual(tracker.snapshot(sessionID: s2)?.accepted, 1)
+        XCTAssertEqual(tracker.snapshot(sessionID: s2)?.inFlight, 0)
+        XCTAssertTrue(tracker.finalizeSession(sessionID: s2))
+        XCTAssertEqual(tracker.trackedSessionCount, 0)
+    }
+
+    func testCallbackRegistryAllowsReEntrantClearAndConcurrentDelivery() {
+        let registry = IGCameraCallbackRegistry()
+        let exp = expectation(description: "re-entrant clear did not deadlock")
+        var hitCount = 0
+
+        registry.setLifecycleHandler { _ in
+            hitCount += 1
+            registry.setLifecycleHandler(nil)
+            exp.fulfill()
+        }
+        registry.invokeLifecycleEvent(.interrupted("test"))
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertEqual(hitCount, 1)
+
+        registry.invokeLifecycleEvent(.interruptionEnded)
+        XCTAssertEqual(hitCount, 1)
+
+        let group = DispatchGroup()
+        for i in 0..<200 {
+            group.enter()
+            DispatchQueue.global(qos: .userInteractive).async {
+                if i % 3 == 0 {
+                    registry.setLifecycleHandler { _ in }
+                } else if i % 3 == 1 {
+                    registry.invokeLifecycleEvent(.runtimeError("err"))
+                } else {
+                    registry.clearAll()
+                }
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 5.0), .success)
+        registry.clearAll()
+    }
+
+    func testVideoBackpressureTrackerMonotonicPTSAndDrops() {
+        let tracker = IGVideoBackpressureTracker()
+        tracker.reset(requestedFPS: 60)
+
+        for i in 0...60 {
+            let pts = CMTime(value: CMTimeValue(i), timescale: 60)
+            XCTAssertTrue(tracker.acceptVideoTimestamp(pts))
+            tracker.recordVideoAppended(pts: pts)
+        }
+        XCTAssertFalse(tracker.acceptVideoTimestamp(CMTime(value: 30, timescale: 60)))
+        XCTAssertFalse(tracker.acceptVideoTimestamp(.invalid))
+
+        tracker.recordVideoWriterBusyDrop()
+        tracker.recordBakeQueueFullDrop()
+
+        let a0 = CMTime(value: 0, timescale: 48000)
+        let a1 = CMTime(value: 1024, timescale: 48000)
+        XCTAssertTrue(tracker.acceptAudioTimestamp(a0))
+        tracker.recordAudioAppended(pts: a0)
+        XCTAssertTrue(tracker.acceptAudioTimestamp(a1))
+        tracker.recordAudioAppended(pts: a1)
+        XCTAssertFalse(tracker.acceptAudioTimestamp(CMTime(value: 512, timescale: 48000)))
+        tracker.recordAudioWriterBusyDrop()
+
+        let snap = tracker.snapshot()
+        XCTAssertEqual(snap.videoFramesAppended, 61)
+        XCTAssertEqual(snap.effectiveVideoFPS, 60.0, accuracy: 0.5)
+        XCTAssertEqual(snap.videoFramesDroppedOutOfOrder, 2)
+        XCTAssertEqual(snap.videoFramesDroppedWriterBusy, 1)
+        XCTAssertEqual(snap.videoFramesDroppedBakeQueueFull, 1)
+        XCTAssertEqual(snap.totalVideoDrops, 4)
+        XCTAssertEqual(snap.audioSamplesAppended, 2)
+        XCTAssertEqual(snap.audioSamplesDroppedOutOfOrder, 1)
+        XCTAssertEqual(snap.audioSamplesDroppedWriterBusy, 1)
+        XCTAssertEqual(snap.totalAudioDrops, 2)
+    }
+
+    func testExternalStorageAccessHandlesRevokedStaleRepeatedAndReplacement() throws {
+        var starts: [URL] = []
+        var stops: [URL] = []
+        var allowAccess = true
+        var writable = true
+        var stale = false
+        let urlA = URL(fileURLWithPath: "/tmp/ssdA")
+        let urlB = URL(fileURLWithPath: "/tmp/ssdB")
+        let bmA = Data("A".utf8)
+        let bmB = Data("B".utf8)
+
+        let mgr = IGExternalStorageAccess(
+            resolveBookmark: { data in
+                if data == bmA { return (urlA, stale) }
+                if data == bmB { return (urlB, stale) }
+                return nil
+            },
+            createBookmark: { url in
+                url == urlA ? Data("A-new".utf8) : Data("B-new".utf8)
+            },
+            startAccess: { url in
+                guard allowAccess else { return false }
+                starts.append(url)
+                return true
+            },
+            stopAccess: { url in
+                stops.append(url)
+            },
+            isWritable: { _ in writable }
+        )
+
+        let r1 = mgr.resolve(enabled: true, bookmarkData: bmA, fallbackPath: nil)
+        let r2 = mgr.resolve(enabled: true, bookmarkData: bmA, fallbackPath: nil)
+        XCTAssertEqual(r1.url, urlA)
+        XCTAssertTrue(r1.usedExternal)
+        XCTAssertEqual(r2.url, urlA)
+        XCTAssertEqual(starts.count, 1)
+        XCTAssertEqual(stops.count, 0)
+
+        stale = true
+        let rStale = mgr.resolve(enabled: true, bookmarkData: bmA, fallbackPath: nil)
+        XCTAssertEqual(rStale.refreshedBookmark, Data("A-new".utf8))
+        stale = false
+
+        let rB = mgr.resolve(enabled: true, bookmarkData: bmB, fallbackPath: nil)
+        XCTAssertEqual(rB.url, urlB)
+        XCTAssertEqual(stops, [urlA])
+        XCTAssertEqual(starts, [urlA, urlB])
+
+        writable = false
+        let rDead = mgr.resolve(enabled: true, bookmarkData: bmB, fallbackPath: nil)
+        XCTAssertNil(rDead.url)
+        XCTAssertFalse(rDead.usedExternal)
+        XCTAssertNotNil(rDead.warning)
+        writable = true
+
+        allowAccess = false
+        let rRevoked = mgr.resolve(enabled: true, bookmarkData: bmA, fallbackPath: nil)
+        XCTAssertNil(rRevoked.url)
+        XCTAssertFalse(rRevoked.usedExternal)
+        XCTAssertTrue(rRevoked.warning?.lowercased().contains("revoked") == true)
+
+        let rOff = mgr.resolve(enabled: false, bookmarkData: bmA, fallbackPath: nil)
+        XCTAssertNil(rOff.url)
+        XCTAssertNil(rOff.warning)
+    }
+
+    @MainActor
+    func testCameraViewDisappearDoesNotClearCaptureOperationState() {
+        let state = AppState()
+        state.onCameraViewAppear()
+        XCTAssertTrue(state.isCameraViewVisible)
+        state.onCameraViewDisappear()
+        XCTAssertFalse(state.isCameraViewVisible)
+        XCTAssertEqual(state.activeCaptureOperation, .idle)
     }
 }

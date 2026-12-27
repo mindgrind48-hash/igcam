@@ -28,16 +28,103 @@ public final class AGVideoEngine: ObservableObject {
     @Published public private(set) var recordedDurationSeconds: Double = 0.0
     @Published public private(set) var lastRecordedURL: URL? = nil
     @Published public private(set) var lastError: String? = nil
+    @Published public private(set) var recordingStats = IGVideoBackpressureSnapshot()
+    public var onWriterFailure: ((String) -> Void)?
 
+    private struct WriterSessionConfig: @unchecked Sendable {
+        let width: Int
+        let height: Int
+        let pixelFormat: OSType
+        let colorProfile: AGVideoColorProfile
+        let colorSpace: CGColorSpace?
+        let requestedFPS: Int
+    }
+
+    private final class SubmissionGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var accepting = false
+        private var didReportFailure = false
+        private var writer: AVAssetWriter?
+        private var videoInput: AVAssetWriterInput?
+        private var audioInput: AVAssetWriterInput?
+        private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
+        private var config: WriterSessionConfig?
+
+        func begin(writer: AVAssetWriter, videoInput: AVAssetWriterInput, audioInput: AVAssetWriterInput, adaptor: AVAssetWriterInputPixelBufferAdaptor, config: WriterSessionConfig) {
+            lock.lock()
+            self.writer = writer
+            self.videoInput = videoInput
+            self.audioInput = audioInput
+            self.adaptor = adaptor
+            self.config = config
+            self.accepting = true
+            self.didReportFailure = false
+            lock.unlock()
+        }
+
+        func snapshotIfAccepting() -> (writer: AVAssetWriter, vIn: AVAssetWriterInput, aIn: AVAssetWriterInput, adaptor: AVAssetWriterInputPixelBufferAdaptor, config: WriterSessionConfig)? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard accepting, let w = writer, let v = videoInput, let a = audioInput, let ad = adaptor, let c = config else {
+                return nil
+            }
+            return (w, v, a, ad, c)
+        }
+
+        func enqueueIfAccepting(
+            on queue: DispatchQueue,
+            _ work: @escaping @Sendable (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, WriterSessionConfig) -> Void
+        ) -> Bool {
+            lock.lock()
+            guard accepting, let w = writer, let v = videoInput, let a = audioInput, let ad = adaptor, let c = config else {
+                lock.unlock()
+                return false
+            }
+            queue.async {
+                work(w, v, a, ad, c)
+            }
+            lock.unlock()
+            return true
+        }
+
+        func closeAndEnqueue(_ queue: DispatchQueue, barrier: @escaping @Sendable () -> Void) {
+            lock.lock()
+            accepting = false
+            queue.async(execute: barrier)
+            lock.unlock()
+        }
+
+        func markFailureReportedOnce() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !didReportFailure else { return false }
+            didReportFailure = true
+            accepting = false
+            return true
+        }
+
+        func currentInputsForFinish() -> (vIn: AVAssetWriterInput, aIn: AVAssetWriterInput)? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let v = videoInput, let a = audioInput else { return nil }
+            return (v, a)
+        }
+
+        func clear() {
+            lock.lock()
+            accepting = false
+            writer = nil
+            videoInput = nil
+            audioInput = nil
+            adaptor = nil
+            config = nil
+            lock.unlock()
+        }
+    }
+
+    private let gate = SubmissionGate()
+    private let backpressure = IGVideoBackpressureTracker()
     private var assetWriter: AVAssetWriter?
-    private var videoInput: AVAssetWriterInput?
-    private var audioInput: AVAssetWriterInput?
-    private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
-    private var targetWidth: Int = 1920
-    private var targetHeight: Int = 1080
-    private var targetPixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-    private var targetColorSpace: CGColorSpace? = CGColorSpace(name: CGColorSpace.itur_709)
-    private var activeColorProfile: AGVideoColorProfile = .sdr
     private var startPTS: CMTime?
     private let writerQueue = DispatchQueue(label: "com.mindgrind.igcam.videowriter", qos: .userInitiated)
     /// 16-bit half-float working CIContext preserves full 10-bit HDR HLG / Apple Log / Log 2 precision during resize/conversion!
@@ -47,9 +134,6 @@ public final class AGVideoEngine: ObservableObject {
     ])
     private var durationTimer: Timer?
     private var recordingStartDate: Date?
-    /// Synchronizes enqueueing frames/audio vs closing submissions on stop so zero trailing samples are lost.
-    private let submissionLock = NSLock()
-    nonisolated(unsafe) private var acceptingNewSubmissions = false
 
     public init() {}
 
@@ -156,17 +240,22 @@ public final class AGVideoEngine: ObservableObject {
         let w = dims.width
         let h = dims.height
         let chosenFmt = Self.preferredWriterPixelFormat(for: colorProfile)
-        self.targetWidth = w
-        self.targetHeight = h
-        self.targetPixelFormat = chosenFmt
-        self.activeColorProfile = colorProfile
+        let colorSpace: CGColorSpace?
         if Self.shouldBypassColorConversion(for: colorProfile) {
-            self.targetColorSpace = nil
+            colorSpace = nil
         } else if colorProfile == .hdrHLG {
-            self.targetColorSpace = CGColorSpace(name: CGColorSpace.itur_2100_HLG)
+            colorSpace = CGColorSpace(name: CGColorSpace.itur_2100_HLG)
         } else {
-            self.targetColorSpace = CGColorSpace(name: CGColorSpace.itur_709)
+            colorSpace = CGColorSpace(name: CGColorSpace.itur_709)
         }
+        let sessionCfg = WriterSessionConfig(
+            width: w,
+            height: h,
+            pixelFormat: chosenFmt,
+            colorProfile: colorProfile,
+            colorSpace: colorSpace,
+            requestedFPS: fps
+        )
 
         var videoSettings: [String: Any] = [
             AVVideoCodecKey: avCodec,
@@ -229,209 +318,237 @@ public final class AGVideoEngine: ObservableObject {
         }
 
         self.assetWriter = writer
-        self.videoInput = vInput
-        self.audioInput = aInput
-        self.adaptor = pxAdaptor
         self.startPTS = nil
         self.recordedDurationSeconds = 0.0
         self.lastError = nil
         self.recordingStartDate = Date()
-        submissionLock.lock()
-        self.acceptingNewSubmissions = true
-        submissionLock.unlock()
+        backpressure.reset(requestedFPS: fps)
+        recordingStats = backpressure.snapshot()
+        gate.begin(writer: writer, videoInput: vInput, audioInput: aInput, adaptor: pxAdaptor, config: sessionCfg)
         isRecording = true
         AGHaptics.detent()
 
-        durationTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+        durationTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, let start = self.recordingStartDate else { return }
                 self.recordedDurationSeconds = Date().timeIntervalSince(start)
+                self.recordingStats = self.backpressure.snapshot()
             }
         }
         return codecResult.didPromote
     }
 
-    /// Appends a video frame.
-    /// - Atomic enqueue barrier under `submissionLock` prevents trailing frame loss during stop.
-    /// - Zero-copy passthrough when incoming `CVPixelBuffer` already matches native `420f` / `x420` 10-bit format & size!
-    /// - Otherwise resizes via color-managed `CIContext` (or raw `NSNull()` bypass for Apple Log / Log 2)
-    ///   and propagates source `CVBuffer` color/log attachments verbatim.
-    public func appendVideoFrame(_ pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
-        submissionLock.lock()
-        guard acceptingNewSubmissions else {
-            submissionLock.unlock()
-            return
+    public func recordBakeQueueDrop() {
+        backpressure.recordBakeQueueFullDrop()
+    }
+
+    public func currentStats() -> IGVideoBackpressureSnapshot {
+        backpressure.snapshot()
+    }
+
+    private func reportWriterFailureIfNeeded(writer: AVAssetWriter, fallback: String) {
+        guard writer.status == .failed || writer.status == .cancelled else { return }
+        guard gate.markFailureReportedOnce() else { return }
+        let msg = writer.error?.localizedDescription ?? fallback
+        AGLogger.video.error("AVAssetWriter failed mid-recording: \(msg)")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.lastError = msg
+            self.recordingStats = self.backpressure.snapshot()
+            self.onWriterFailure?(msg)
         }
-        writerQueue.async { [weak self] in
-            guard let self,
-                  let writer = self.assetWriter,
-                  let vIn = self.videoInput,
-                  let adaptor = self.adaptor,
-                  writer.status == .writing else { return }
+    }
+
+    /// Appends a raw video frame with lock-protected submission gate, monotonic PTS check,
+    /// backpressure drop telemetry, zero-copy matching passthrough, and pre-render attachment propagation.
+    public func appendVideoFrame(_ pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
+        _ = gate.enqueueIfAccepting(on: writerQueue) { [weak self] writer, vIn, _, adaptor, cfg in
+            guard let self else { return }
+            if writer.status != .writing {
+                self.reportWriterFailureIfNeeded(writer: writer, fallback: "Video writer stopped unexpectedly.")
+                return
+            }
+            guard self.backpressure.acceptVideoTimestamp(presentationTime) else { return }
 
             if self.startPTS == nil {
                 self.startPTS = presentationTime
                 writer.startSession(atSourceTime: presentationTime)
             }
-            guard vIn.isReadyForMoreMediaData else { return }
+            guard vIn.isReadyForMoreMediaData else {
+                self.backpressure.recordVideoWriterBusyDrop()
+                return
+            }
 
             let srcW = CVPixelBufferGetWidth(pixelBuffer)
             let srcH = CVPixelBufferGetHeight(pixelBuffer)
             let srcFmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
 
-            if srcW == self.targetWidth && srcH == self.targetHeight && srcFmt == self.targetPixelFormat {
-                adaptor.append(pixelBuffer, withPresentationTime: presentationTime)
+            if srcW == cfg.width && srcH == cfg.height && srcFmt == cfg.pixelFormat {
+                if adaptor.append(pixelBuffer, withPresentationTime: presentationTime) {
+                    self.backpressure.recordVideoAppended(pts: presentationTime)
+                } else {
+                    self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed appending video frame.")
+                }
                 return
             }
 
-            guard let pool = adaptor.pixelBufferPool else { return }
+            guard let pool = adaptor.pixelBufferPool else {
+                self.backpressure.recordVideoWriterBusyDrop()
+                return
+            }
             var outBuf: CVPixelBuffer?
             guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outBuf) == kCVReturnSuccess,
-                  let dest = outBuf else { return }
+                  let dest = outBuf else {
+                self.backpressure.recordVideoWriterBusyDrop()
+                return
+            }
 
-            let bypassColor = Self.shouldBypassColorConversion(for: self.activeColorProfile)
+            let bypassColor = Self.shouldBypassColorConversion(for: cfg.colorProfile)
             let srcCI: CIImage = bypassColor
                 ? CIImage(cvPixelBuffer: pixelBuffer, options: [.colorSpace: NSNull()])
                 : CIImage(cvPixelBuffer: pixelBuffer)
 
-            let scaleX = CGFloat(self.targetWidth) / max(srcCI.extent.width, 1)
-            let scaleY = CGFloat(self.targetHeight) / max(srcCI.extent.height, 1)
+            let scaleX = CGFloat(cfg.width) / max(srcCI.extent.width, 1)
+            let scaleY = CGFloat(cfg.height) / max(srcCI.extent.height, 1)
             let scale = max(scaleX, scaleY)
             let scaled = srcCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            let ox = (scaled.extent.width - CGFloat(self.targetWidth)) * 0.5
-            let oy = (scaled.extent.height - CGFloat(self.targetHeight)) * 0.5
-            let outBounds = CGRect(x: 0, y: 0, width: self.targetWidth, height: self.targetHeight)
+            let ox = (scaled.extent.width - CGFloat(cfg.width)) * 0.5
+            let oy = (scaled.extent.height - CGFloat(cfg.height)) * 0.5
+            let outBounds = CGRect(x: 0, y: 0, width: cfg.width, height: cfg.height)
             let cropped = scaled
-                .cropped(to: CGRect(x: ox, y: oy, width: CGFloat(self.targetWidth), height: CGFloat(self.targetHeight)))
+                .cropped(to: CGRect(x: ox, y: oy, width: CGFloat(cfg.width), height: CGFloat(cfg.height)))
                 .transformed(by: CGAffineTransform(translationX: -ox, y: -oy))
 
+            CVBufferPropagateAttachments(pixelBuffer, dest)
             if bypassColor {
-                // Propagate hardware color/log attachments BEFORE Core Image renders to YUV
-                // (never write a hand-typed "AppleLog2" string — rely on real hardware attachments!).
-                CVBufferPropagateAttachments(pixelBuffer, dest)
-                if self.activeColorProfile == .appleLog,
+                if cfg.colorProfile == .appleLog,
                    CVBufferCopyAttachment(dest, kCVImageBufferLogTransferFunctionKey, nil) == nil {
                     CVBufferSetAttachment(dest, kCVImageBufferLogTransferFunctionKey, kCVImageBufferLogTransferFunction_AppleLog, .shouldPropagate)
                 }
                 self.ciContext.render(cropped, to: dest, bounds: outBounds, colorSpace: nil)
             } else {
-                CVBufferPropagateAttachments(pixelBuffer, dest)
-                let cs = self.targetColorSpace ?? CGColorSpaceCreateDeviceRGB()
+                let cs = cfg.colorSpace ?? CGColorSpaceCreateDeviceRGB()
                 self.ciContext.render(cropped, to: dest, bounds: outBounds, colorSpace: cs)
             }
-            adaptor.append(dest, withPresentationTime: presentationTime)
+
+            if adaptor.append(dest, withPresentationTime: presentationTime) {
+                self.backpressure.recordVideoAppended(pts: presentationTime)
+            } else {
+                self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed appending resized video frame.")
+            }
         }
-        submissionLock.unlock()
     }
 
     public func appendAudioSample(_ sampleBuffer: CMSampleBuffer) {
-        submissionLock.lock()
-        guard acceptingNewSubmissions else {
-            submissionLock.unlock()
-            return
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        _ = gate.enqueueIfAccepting(on: writerQueue) { [weak self] writer, _, aIn, _, _ in
+            guard let self else { return }
+            if writer.status != .writing {
+                self.reportWriterFailureIfNeeded(writer: writer, fallback: "Video writer stopped during audio append.")
+                return
+            }
+            guard self.startPTS != nil else { return }
+            guard self.backpressure.acceptAudioTimestamp(pts) else { return }
+            guard aIn.isReadyForMoreMediaData else {
+                self.backpressure.recordAudioWriterBusyDrop()
+                return
+            }
+            if aIn.append(sampleBuffer) {
+                self.backpressure.recordAudioAppended(pts: pts)
+            } else {
+                self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed appending audio sample.")
+            }
         }
-        writerQueue.async { [weak self] in
-            guard let self,
-                  let writer = self.assetWriter,
-                  let aIn = self.audioInput,
-                  self.startPTS != nil,
-                  writer.status == .writing,
-                  aIn.isReadyForMoreMediaData else { return }
-            aIn.append(sampleBuffer)
-        }
-        submissionLock.unlock()
     }
 
-    /// Appends a processed `CIImage` (when user explicitly opts into live video effects/beauty)
-    /// reusing the writer's own pooled buffer and propagating source color/log attachments.
+    /// Appends a processed `CIImage` (opt-in baked video effects) using immutable `WriterSessionConfig`,
+    /// monotonic PTS checking, drop tracking, and pre-render color/log attachment propagation.
     public func appendVideoCIImage(_ image: CIImage, sourceBuffer: CVPixelBuffer, presentationTime: CMTime) {
-        submissionLock.lock()
-        guard acceptingNewSubmissions else {
-            submissionLock.unlock()
-            return
-        }
-        writerQueue.async { [weak self] in
-            guard let self,
-                  let writer = self.assetWriter,
-                  let vIn = self.videoInput,
-                  let adaptor = self.adaptor,
-                  writer.status == .writing else { return }
+        _ = gate.enqueueIfAccepting(on: writerQueue) { [weak self] writer, vIn, _, adaptor, cfg in
+            guard let self else { return }
+            if writer.status != .writing {
+                self.reportWriterFailureIfNeeded(writer: writer, fallback: "Video writer stopped during baked append.")
+                return
+            }
+            guard self.backpressure.acceptVideoTimestamp(presentationTime) else { return }
 
             if self.startPTS == nil {
                 self.startPTS = presentationTime
                 writer.startSession(atSourceTime: presentationTime)
             }
             guard vIn.isReadyForMoreMediaData,
-                  let pool = adaptor.pixelBufferPool else { return }
+                  let pool = adaptor.pixelBufferPool else {
+                self.backpressure.recordVideoWriterBusyDrop()
+                return
+            }
             var outBuf: CVPixelBuffer?
             guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outBuf) == kCVReturnSuccess,
-                  let dest = outBuf else { return }
+                  let dest = outBuf else {
+                self.backpressure.recordVideoWriterBusyDrop()
+                return
+            }
 
-            let scaleX = CGFloat(self.targetWidth) / max(image.extent.width, 1)
-            let scaleY = CGFloat(self.targetHeight) / max(image.extent.height, 1)
+            let scaleX = CGFloat(cfg.width) / max(image.extent.width, 1)
+            let scaleY = CGFloat(cfg.height) / max(image.extent.height, 1)
             let scale = max(scaleX, scaleY)
             let shifted = image.transformed(by: CGAffineTransform(translationX: -image.extent.origin.x, y: -image.extent.origin.y)
                 .concatenating(CGAffineTransform(scaleX: scale, y: scale)))
-            let ox = (shifted.extent.width - CGFloat(self.targetWidth)) * 0.5
-            let oy = (shifted.extent.height - CGFloat(self.targetHeight)) * 0.5
-            let outBounds = CGRect(x: 0, y: 0, width: self.targetWidth, height: self.targetHeight)
+            let ox = (shifted.extent.width - CGFloat(cfg.width)) * 0.5
+            let oy = (shifted.extent.height - CGFloat(cfg.height)) * 0.5
+            let outBounds = CGRect(x: 0, y: 0, width: cfg.width, height: cfg.height)
             let cropped = shifted
-                .cropped(to: CGRect(x: ox, y: oy, width: CGFloat(self.targetWidth), height: CGFloat(self.targetHeight)))
+                .cropped(to: CGRect(x: ox, y: oy, width: CGFloat(cfg.width), height: CGFloat(cfg.height)))
                 .transformed(by: CGAffineTransform(translationX: -ox, y: -oy))
 
-            let bypassColor = Self.shouldBypassColorConversion(for: self.activeColorProfile)
-            // Propagate hardware color/log attachments BEFORE Core Image renders to the pooled YUV buffer
+            let bypassColor = Self.shouldBypassColorConversion(for: cfg.colorProfile)
             CVBufferPropagateAttachments(sourceBuffer, dest)
-            self.ciContext.render(cropped, to: dest, bounds: outBounds, colorSpace: bypassColor ? nil : (self.targetColorSpace ?? CGColorSpaceCreateDeviceRGB()))
-            adaptor.append(dest, withPresentationTime: presentationTime)
+            self.ciContext.render(cropped, to: dest, bounds: outBounds, colorSpace: bypassColor ? nil : (cfg.colorSpace ?? CGColorSpaceCreateDeviceRGB()))
+            if adaptor.append(dest, withPresentationTime: presentationTime) {
+                self.backpressure.recordVideoAppended(pts: presentationTime)
+            } else {
+                self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed appending baked video frame.")
+            }
         }
-        submissionLock.unlock()
     }
 
     public func stopRecording() async -> URL? {
         guard isRecording else { return nil }
-        // Round-4 fix: guard `isFinishing` until writer finalization fully finishes and clears references,
-        // preventing quick-restart races from overwriting writer/input state!
         isRecording = false
         isFinishing = true
-        defer { isFinishing = false }
         durationTimer?.invalidate()
         durationTimer = nil
         AGHaptics.shutter()
 
         guard let writer = assetWriter else {
-            submissionLock.lock()
-            acceptingNewSubmissions = false
-            submissionLock.unlock()
+            gate.clear()
+            isFinishing = false
             return nil
         }
         let outURL = writer.outputURL
 
-        // Atomically close new submissions AND enqueue the finish barrier under the same lock
-        // so zero in-flight frame/audio callbacks can slip past the stop barrier!
+        // Atomically close new submissions AND enqueue finish barrier onto writerQueue
+        // (use `currentInputsForFinish` so inputs are marked finished even if a mid-recording error already closed `accepting`!)
+        let finishInputs = gate.currentInputsForFinish()
         let didStartSession = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-            submissionLock.lock()
-            acceptingNewSubmissions = false
-            writerQueue.async { [weak self] in
+            gate.closeAndEnqueue(writerQueue) { [weak self] in
                 guard let self else {
                     cont.resume(returning: false)
                     return
                 }
                 let started = (self.startPTS != nil)
-                self.videoInput?.markAsFinished()
-                self.audioInput?.markAsFinished()
+                finishInputs?.vIn.markAsFinished()
+                finishInputs?.aIn.markAsFinished()
                 cont.resume(returning: started)
             }
-            submissionLock.unlock()
         }
 
         if !didStartSession {
             writer.cancelWriting()
             try? FileManager.default.removeItem(at: outURL)
+            gate.clear()
             assetWriter = nil
-            videoInput = nil
-            audioInput = nil
-            adaptor = nil
+            recordingStats = backpressure.snapshot()
+            isFinishing = false
             lastError = "No frames were recorded."
             return nil
         }
@@ -440,10 +557,10 @@ public final class AGVideoEngine: ObservableObject {
             writer.finishWriting { cont.resume() }
         }
 
+        gate.clear()
         assetWriter = nil
-        videoInput = nil
-        audioInput = nil
-        adaptor = nil
+        recordingStats = backpressure.snapshot()
+        isFinishing = false
 
         if writer.status == .completed {
             lastRecordedURL = outURL

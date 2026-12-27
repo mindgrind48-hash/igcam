@@ -296,7 +296,7 @@ public struct AGProDrawer: View {
             }.font(.system(size: 12)).foregroundStyle(AGTheme.bone)
 
             if appState.selectedMode == .video {
-                let isLockedDuringRec = appState.videoEngine.isRecording || appState.videoEngine.isFinishing
+                let isLockedDuringRec = appState.isCaptureSessionBusy
                 Divider().overlay(Color.white.opacity(0.1))
                 HStack {
                     Picker("Res", selection: $settings.videoResolution) {
@@ -305,7 +305,7 @@ public struct AGProDrawer: View {
                     .pickerStyle(.segmented)
                     .disabled(isLockedDuringRec)
                     .onChange(of: settings.videoResolution) { _, res in
-                        guard !appState.videoEngine.isRecording && !appState.videoEngine.isFinishing else { return }
+                        guard !appState.isCaptureSessionBusy else { return }
                         camera.applyVideoColorProfile(settings.videoColorProfile, resolution: res, fps: settings.videoFPS, stabilizationEnabled: settings.videoStabilizationEnabled)
                     }
                     Picker("FPS", selection: $settings.videoFPS) {
@@ -314,12 +314,12 @@ public struct AGProDrawer: View {
                     .pickerStyle(.menu).tint(AGTheme.amber)
                     .disabled(isLockedDuringRec)
                     .onChange(of: settings.videoFPS) { _, fps in
-                        guard !appState.videoEngine.isRecording && !appState.videoEngine.isFinishing else { return }
+                        guard !appState.isCaptureSessionBusy else { return }
                         camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: fps, stabilizationEnabled: settings.videoStabilizationEnabled)
                     }
                 }
                 if isLockedDuringRec {
-                    Text("Video format controls are locked while recording.")
+                    Text("Video format controls are locked while capturing.")
                         .font(.system(size: 10))
                         .foregroundStyle(AGTheme.muted)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -339,7 +339,7 @@ public struct AGProDrawer: View {
                     }.pickerStyle(.menu).tint(AGTheme.amber).disabled(isLockedDuringRec)
                 }
                 .onChange(of: settings.videoColorProfile) { _, p in
-                    guard !appState.videoEngine.isRecording && !appState.videoEngine.isFinishing else { return }
+                    guard !appState.isCaptureSessionBusy else { return }
                     camera.applyVideoColorProfile(p, resolution: settings.videoResolution, fps: settings.videoFPS, stabilizationEnabled: settings.videoStabilizationEnabled)
                 }
                 Toggle("Video Stabilization", isOn: $settings.videoStabilizationEnabled)

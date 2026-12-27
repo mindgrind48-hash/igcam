@@ -42,7 +42,7 @@ public final class AGSettingsStore: ObservableObject {
     @Published public var recordToExternalStorage: Bool = false
     @Published public var externalStoragePath: String? = nil
     @Published public var externalStorageBookmark: Data? = nil
-    private var activeSecurityScopedURL: URL? = nil
+    private let externalStorageAccess = IGExternalStorageAccess()
     @Published public var savedCameraPresets: [AGCameraPreset] = []
     @Published public var savedRecipes: [AGFilmRecipe] = []
     @Published public var favoriteLookIDs: Set<String> = []
@@ -220,56 +220,27 @@ public final class AGSettingsStore: ObservableObject {
         AGHaptics.isEnabled = hapticsEnabled
     }
 
-    /// Stores a security-scoped bookmark for the selected external folder so access survives app relaunches.
+    /// Stores a verified security-scoped bookmark for the selected external folder so access survives app relaunches.
     public func setExternalStorageFolder(_ url: URL) throws {
-        let sameURL = (activeSecurityScopedURL?.standardizedFileURL == url.standardizedFileURL)
-        if !sameURL {
-            if let prev = activeSecurityScopedURL {
-                prev.stopAccessingSecurityScopedResource()
-                activeSecurityScopedURL = nil
-            }
-            if url.startAccessingSecurityScopedResource() {
-                activeSecurityScopedURL = url
-            }
-        }
-        let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        let bookmark = try externalStorageAccess.selectFolder(url)
         externalStorageBookmark = bookmark
         externalStoragePath = url.path
         save()
     }
 
-    /// Resolves and activates the persisted external storage folder bookmark without accumulating
-    /// unbalanced `startAccessingSecurityScopedResource()` calls for the same URL.
+    /// Resolves and verifies the persisted external storage folder bookmark with strict failure handling
+    /// (never claims external storage is ready if `startAccessingSecurityScopedResource()` fails!).
     public func resolveExternalStorageURL() -> (url: URL?, warning: String?) {
-        guard recordToExternalStorage else { return (nil, nil) }
-        if let data = externalStorageBookmark {
-            var stale = false
-            if let resolved = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
-                let alreadyActive = (activeSecurityScopedURL?.standardizedFileURL == resolved.standardizedFileURL)
-                if !alreadyActive {
-                    if let prev = activeSecurityScopedURL {
-                        prev.stopAccessingSecurityScopedResource()
-                        activeSecurityScopedURL = nil
-                    }
-                    if resolved.startAccessingSecurityScopedResource() {
-                        activeSecurityScopedURL = resolved
-                    }
-                }
-                if stale {
-                    externalStorageBookmark = try? resolved.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
-                    save()
-                }
-                if FileManager.default.isWritableFile(atPath: resolved.path) {
-                    return (resolved, nil)
-                }
-                return (nil, "External folder is not writable; saving internally.")
-            }
-            return (nil, "External folder bookmark expired; re-select folder.")
+        let res = externalStorageAccess.resolve(
+            enabled: recordToExternalStorage,
+            bookmarkData: externalStorageBookmark,
+            fallbackPath: externalStoragePath
+        )
+        if let refreshed = res.refreshedBookmark {
+            externalStorageBookmark = refreshed
+            save()
         }
-        if let path = externalStoragePath, FileManager.default.isWritableFile(atPath: path) {
-            return (URL(fileURLWithPath: path), nil)
-        }
-        return (nil, "No external folder selected; saving internally.")
+        return (res.url, res.warning)
     }
 
     /// Resets ONLY filters, looks, texture, tone, grain, curves, and active LUTs back to zero.
@@ -325,10 +296,7 @@ public final class AGSettingsStore: ObservableObject {
         recordToExternalStorage = false
         externalStoragePath = nil
         externalStorageBookmark = nil
-        if let prev = activeSecurityScopedURL {
-            prev.stopAccessingSecurityScopedResource()
-            activeSecurityScopedURL = nil
-        }
+        externalStorageAccess.releaseAccess()
         astroMaxSeconds = 24.0
         longExposureDurationSeconds = 4.0
         longExposureMode = .waterSmoothing
