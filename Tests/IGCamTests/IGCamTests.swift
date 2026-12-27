@@ -625,4 +625,136 @@ final class IGCamTests: XCTestCase {
         state.finalizeActiveCaptureForInterruption(reason: "test interruption")
         XCTAssertEqual(state.activeCaptureOperation, .idle)
     }
+
+    func testPendingVideoStartTrackerCancelsOnInterruption() {
+        var tracker = IGPendingVideoStartTracker()
+        XCTAssertFalse(tracker.hasPending)
+
+        let id1 = tracker.begin()
+        XCTAssertTrue(tracker.hasPending)
+        // Simulated interruption / background cancels pending start before format confirmation finishes
+        tracker.cancel()
+        XCTAssertFalse(tracker.hasPending)
+        XCTAssertFalse(tracker.consumeIfValid(id1))
+
+        // Uninterrupted start succeeds exactly once; duplicate/stale IDs are rejected
+        let id2 = tracker.begin()
+        XCTAssertFalse(tracker.consumeIfValid(id1))
+        XCTAssertTrue(tracker.consumeIfValid(id2))
+        XCTAssertFalse(tracker.consumeIfValid(id2))
+        XCTAssertFalse(tracker.hasPending)
+    }
+
+    func testFocusBracketRetriesOnceAbortsOnUnconfirmedAndAlwaysRestoresAF() async throws {
+        // Case 1: first attempt unconfirmed, retry confirms -> succeeds & restores AF once
+        var attempts: [Float] = []
+        var restoreCount = 0
+        var capturedCount = 0
+        let okFrames = try await AGCaptureEngine.runFocusBracketSequence(
+            steps: 3,
+            dampingNanoseconds: 0,
+            setFocus: { pos in
+                attempts.append(pos)
+                // Fail only the very first call to step 0
+                return attempts.count != 1
+            },
+            captureFrame: {
+                capturedCount += 1
+                return capturedCount
+            },
+            restoreAutoFocus: { restoreCount += 1 }
+        )
+        XCTAssertEqual(okFrames, [1, 2, 3])
+        XCTAssertEqual(attempts.count, 4) // step 0 retried once, steps 1 & 2 once each
+        XCTAssertEqual(restoreCount, 1)
+
+        // Case 2: two consecutive unconfirmed attempts -> throws focusLockTimedOut & restores AF without capturing
+        var failRestore = 0
+        var failCaptures = 0
+        do {
+            _ = try await AGCaptureEngine.runFocusBracketSequence(
+                steps: 3,
+                dampingNanoseconds: 0,
+                setFocus: { _ in false },
+                captureFrame: {
+                    failCaptures += 1
+                    return failCaptures
+                },
+                restoreAutoFocus: { failRestore += 1 }
+            )
+            XCTFail("Expected focusLockTimedOut when lens never confirms focus lock")
+        } catch let err as AGCaptureError {
+            if case .focusLockTimedOut = err {
+                // expected
+            } else {
+                XCTFail("Unexpected AGCaptureError: \(err)")
+            }
+        }
+        XCTAssertEqual(failCaptures, 0)
+        XCTAssertEqual(failRestore, 1)
+    }
+
+    func testBoundedRetryQueuePreservesAudioVideoSyncAndCountsDiscards() {
+        var audioQ = IGBoundedRetryQueue<CMTime>(maxItems: 4)
+        let tracker = IGVideoBackpressureTracker()
+        tracker.reset(requestedFPS: 60)
+
+        // Simulated 5-sample audio stall -> oldest evicted, remaining 4 stay FIFO
+        XCTAssertFalse(audioQ.enqueue(CMTime(value: 0, timescale: 48000)))
+        XCTAssertFalse(audioQ.enqueue(CMTime(value: 1024, timescale: 48000)))
+        XCTAssertFalse(audioQ.enqueue(CMTime(value: 2048, timescale: 48000)))
+        XCTAssertFalse(audioQ.enqueue(CMTime(value: 3072, timescale: 48000)))
+        XCTAssertTrue(audioQ.enqueue(CMTime(value: 4096, timescale: 48000)))
+        tracker.recordAudioWriterBusyDrop()
+        XCTAssertEqual(audioQ.count, 4)
+
+        // Simulated multi-tick stop drain: writer accepts 2 samples, stalls, then accepts final 2
+        var appendedAudio: [CMTime] = []
+        var ticksRemaining = 2
+        let pass1 = audioQ.drain(
+            isReady: { ticksRemaining > 0 },
+            append: { pts in
+                ticksRemaining -= 1
+                appendedAudio.append(pts)
+                tracker.recordAudioAppended(pts: pts)
+                return true
+            }
+        )
+        XCTAssertEqual(pass1.appended, 2)
+        XCTAssertFalse(pass1.failed)
+        XCTAssertEqual(audioQ.count, 2) // NOT discarded while writer temporarily backpressured!
+
+        // Writer becomes ready again -> remaining 2 drained in strict chronological order
+        let pass2 = audioQ.drain(
+            isReady: { true },
+            append: { pts in
+                appendedAudio.append(pts)
+                tracker.recordAudioAppended(pts: pts)
+                return true
+            }
+        )
+        XCTAssertEqual(pass2.appended, 2)
+        XCTAssertFalse(pass2.failed)
+        XCTAssertTrue(audioQ.isEmpty)
+        XCTAssertEqual(appendedAudio, [
+            CMTime(value: 1024, timescale: 48000),
+            CMTime(value: 2048, timescale: 48000),
+            CMTime(value: 3072, timescale: 48000),
+            CMTime(value: 4096, timescale: 48000)
+        ])
+
+        // Simulated video + audio alignment check after draining
+        var videoQ = IGBoundedRetryQueue<CMTime>(maxItems: 3)
+        XCTAssertFalse(videoQ.enqueue(CMTime(value: 2, timescale: 60)))
+        XCTAssertFalse(videoQ.enqueue(CMTime(value: 3, timescale: 60)))
+        XCTAssertFalse(videoQ.enqueue(CMTime(value: 4, timescale: 60)))
+        // Forced deadline discard explicitly counts remaining 3 frames instead of silently wiping
+        let discarded = videoQ.discardAll()
+        tracker.recordVideoWriterBusyDrops(discarded)
+
+        let snap = tracker.snapshot()
+        XCTAssertEqual(snap.audioSamplesAppended, 4)
+        XCTAssertEqual(snap.audioSamplesDroppedWriterBusy, 1)
+        XCTAssertEqual(snap.videoFramesDroppedWriterBusy, 3)
+    }
 }

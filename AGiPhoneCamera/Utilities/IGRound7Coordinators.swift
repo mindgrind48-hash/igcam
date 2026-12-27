@@ -516,7 +516,16 @@ public final class IGVideoBackpressureTracker: @unchecked Sendable {
     }
 
     public func recordVideoWriterBusyDrop() {
-        lock.lock(); stats.videoFramesDroppedWriterBusy += 1; lock.unlock()
+        recordVideoWriterBusyDrops(1)
+    }
+
+    public func recordVideoWriterBusyDrops(_ count: Int) {
+        guard count > 0 else { return }
+        lock.lock(); stats.videoFramesDroppedWriterBusy += count; lock.unlock()
+    }
+
+    public func recordVideoOutOfOrderDrop() {
+        lock.lock(); stats.videoFramesDroppedOutOfOrder += 1; lock.unlock()
     }
 
     public func recordBakeQueueFullDrop() {
@@ -542,12 +551,105 @@ public final class IGVideoBackpressureTracker: @unchecked Sendable {
     }
 
     public func recordAudioWriterBusyDrop() {
-        lock.lock(); stats.audioSamplesDroppedWriterBusy += 1; lock.unlock()
+        recordAudioWriterBusyDrops(1)
+    }
+
+    public func recordAudioWriterBusyDrops(_ count: Int) {
+        guard count > 0 else { return }
+        lock.lock(); stats.audioSamplesDroppedWriterBusy += count; lock.unlock()
+    }
+
+    public func recordAudioOutOfOrderDrop() {
+        lock.lock(); stats.audioSamplesDroppedOutOfOrder += 1; lock.unlock()
     }
 
     public func snapshot() -> IGVideoBackpressureSnapshot {
         lock.lock()
         defer { lock.unlock() }
         return stats
+    }
+}
+
+// MARK: - 6. Bounded FIFO Retry Queue (Transient Writer Backpressure)
+
+/// Strictly memory-bounded FIFO ring used for brief `AVAssetWriterInput` stalls
+/// (audio & video). Every overflow eviction or stop-time discard returns an exact
+/// count so no sample is ever silently wiped without telemetry.
+public struct IGBoundedRetryQueue<Item> {
+    public let maxItems: Int
+    private var storage: [Item] = []
+
+    public init(maxItems: Int) {
+        self.maxItems = max(1, maxItems)
+    }
+
+    public var count: Int { storage.count }
+    public var isEmpty: Bool { storage.isEmpty }
+    public var lastItem: Item? { storage.last }
+
+    /// Enqueues an item at the back. Returns `true` if the oldest item had to be evicted to honor `maxItems`.
+    @discardableResult
+    public mutating func enqueue(_ item: Item) -> Bool {
+        var droppedOldest = false
+        if storage.count >= maxItems {
+            storage.removeFirst()
+            droppedOldest = true
+        }
+        storage.append(item)
+        return droppedOldest
+    }
+
+    /// Drains items in strict FIFO order while `isReady()` is true.
+    /// Stops immediately on backpressure (`!isReady()`) without dropping un-appended items.
+    /// On append failure (`append(item) == false`), reports `failed = true` and leaves caller to account for remaining items.
+    public mutating func drain(isReady: () -> Bool, append: (Item) -> Bool) -> (appended: Int, failed: Bool) {
+        var appended = 0
+        while !storage.isEmpty && isReady() {
+            let next = storage.removeFirst()
+            if append(next) {
+                appended += 1
+            } else {
+                return (appended, true)
+            }
+        }
+        return (appended, false)
+    }
+
+    /// Empties all remaining items and returns the exact number discarded.
+    @discardableResult
+    public mutating func discardAll() -> Int {
+        let count = storage.count
+        storage.removeAll(keepingCapacity: false)
+        return count
+    }
+}
+
+// MARK: - 7. Pending Video Start Cancellation Tracker
+
+/// Tracks an asynchronous video recording start awaiting hardware format confirmation.
+/// Interruption or backgrounding calls `cancel()` so the late continuation cannot start `AVAssetWriter`.
+public struct IGPendingVideoStartTracker: Sendable {
+    private var pendingID: UUID?
+
+    public init() {}
+
+    public var hasPending: Bool { pendingID != nil }
+
+    @discardableResult
+    public mutating func begin() -> UUID {
+        let id = UUID()
+        pendingID = id
+        return id
+    }
+
+    public mutating func cancel() {
+        pendingID = nil
+    }
+
+    /// Returns `true` and clears state strictly if `id` matches the active uncancelled pending start.
+    public mutating func consumeIfValid(_ id: UUID) -> Bool {
+        guard pendingID == id else { return false }
+        pendingID = nil
+        return true
     }
 }

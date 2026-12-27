@@ -95,7 +95,7 @@ public final class AppState: ObservableObject {
     private var astroToken: UUID?
     private var panoramaFrames: [CIImage] = []
     private var activePanoramaSessionID: UUID?
-    private var pendingVideoStartID: UUID?
+    private var pendingVideoStart = IGPendingVideoStartTracker()
     private var focusStackTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
 
@@ -189,7 +189,7 @@ public final class AppState: ObservableObject {
             stopActiveVideoRecording()
         } else if activeCaptureOperation == .videoRecording {
             // Cancel pending start awaiting format confirmation so UI never sticks in .videoRecording!
-            pendingVideoStartID = nil
+            pendingVideoStart.cancel()
             activeCaptureOperation = .idle
             syncSubsystemPowerStates()
         } else if activeCaptureOperation == .focusStack {
@@ -1270,8 +1270,7 @@ public final class AppState: ObservableObject {
                 showToast(camera.isConfiguringVideoFormat ? "Applying video format…" : "Finishing previous capture…")
                 return
             }
-            let startID = UUID()
-            pendingVideoStartID = startID
+            let startID = pendingVideoStart.begin()
             activeCaptureOperation = .videoRecording
             Task {
                 // Confirm video format synchronously on sessionQueue BEFORE starting writer!
@@ -1282,11 +1281,10 @@ public final class AppState: ObservableObject {
                     stabilizationEnabled: settings.videoStabilizationEnabled
                 )
                 // Abort cleanly if an interruption/background cancelled this pending start while awaiting!
-                guard self.pendingVideoStartID == startID, self.activeCaptureOperation == .videoRecording else {
+                guard self.pendingVideoStart.consumeIfValid(startID), self.activeCaptureOperation == .videoRecording else {
                     return
                 }
                 guard check.ok else {
-                    self.pendingVideoStartID = nil
                     self.activeCaptureOperation = .idle
                     showToast(check.warning ?? "Requested video format is unavailable.")
                     AGHaptics.error()
@@ -1309,7 +1307,6 @@ public final class AppState: ObservableObject {
                         portrait: isPortrait,
                         externalStorageDirectory: extResult.url
                     )
-                    self.pendingVideoStartID = nil
                     if !videoEngine.isRecording {
                         activeCaptureOperation = .idle
                     }
@@ -1320,7 +1317,6 @@ public final class AppState: ObservableObject {
                         showToast("Recording \(settings.videoResolution.rawValue) \(settings.videoFPS)fps · \(settings.videoCodec.rawValue)")
                     }
                 } catch {
-                    self.pendingVideoStartID = nil
                     if activeCaptureOperation == .videoRecording { activeCaptureOperation = .idle }
                     syncSubsystemPowerStates()
                     showToast("Video error: \(error.localizedDescription)")

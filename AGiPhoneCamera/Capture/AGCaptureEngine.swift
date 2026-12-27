@@ -239,6 +239,48 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Pure focus-bracket execution engine (unit-testable without real camera hardware).
+    /// Retries focus lock once per step, throws `AGCaptureError.focusLockTimedOut` if unconfirmed,
+    /// and ALWAYS calls `restoreAutoFocus()` on success, failure, or cancellation.
+    public static func runFocusBracketSequence<Frame>(
+        steps: Int,
+        nearPosition: Float = 0.08,
+        farPosition: Float = 0.92,
+        dampingNanoseconds: UInt64 = 180_000_000,
+        setFocus: (Float) async -> Bool,
+        captureFrame: () async throws -> Frame,
+        restoreAutoFocus: () async -> Void
+    ) async throws -> [Frame] {
+        let safeSteps = max(2, min(steps, 12))
+        var results: [Frame] = []
+        do {
+            for i in 0..<safeSteps {
+                try Task.checkCancellation()
+                let t = Float(i) / Float(safeSteps - 1)
+                let pos = nearPosition + (farPosition - nearPosition) * t
+                var confirmed = await setFocus(pos)
+                if !confirmed {
+                    try Task.checkCancellation()
+                    confirmed = await setFocus(pos)
+                }
+                guard confirmed else {
+                    throw AGCaptureError.focusLockTimedOut(pos)
+                }
+                try Task.checkCancellation()
+                if dampingNanoseconds > 0 {
+                    try await Task.sleep(nanoseconds: dampingNanoseconds)
+                }
+                try Task.checkCancellation()
+                results.append(try await captureFrame())
+            }
+            await restoreAutoFocus()
+            return results
+        } catch {
+            await restoreAutoFocus()
+            throw error
+        }
+    }
+
     /// Captures a focus-bracket sequence stepping `lensPosition` from `near` to `far`,
     /// always restoring autofocus even if any capture throws an error.
     public func captureFocusBracket(
@@ -247,25 +289,13 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         nearPosition: Float = 0.08,
         farPosition: Float = 0.92
     ) async throws -> [AGCapturedFrameData] {
-        let safeSteps = max(2, min(steps, 12))
-        var results: [AGCapturedFrameData] = []
-        do {
-            for i in 0..<safeSteps {
-                try Task.checkCancellation()
-                let t = Float(i) / Float(safeSteps - 1)
-                let pos = nearPosition + (farPosition - nearPosition) * t
-                var confirmed = await cameraEngine.setManualFocusAndWait(lensPosition: pos)
-                if !confirmed {
-                    try Task.checkCancellation()
-                    confirmed = await cameraEngine.setManualFocusAndWait(lensPosition: pos)
-                }
-                guard confirmed else {
-                    throw AGCaptureError.focusLockTimedOut(pos)
-                }
-                try Task.checkCancellation()
-                try await Task.sleep(nanoseconds: 180_000_000) // Post-lock mechanical lens damping
-                try Task.checkCancellation()
-                let frame = try await capturePhoto(
+        try await Self.runFocusBracketSequence(
+            steps: steps,
+            nearPosition: nearPosition,
+            farPosition: farPosition,
+            setFocus: { pos in await cameraEngine.setManualFocusAndWait(lensPosition: pos) },
+            captureFrame: {
+                try await self.capturePhoto(
                     format: .heif,
                     resolution: .standard12MP,
                     flashMode: .off,
@@ -273,14 +303,9 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
                     zeroShutterLag: false,
                     enableDepth: false
                 )
-                results.append(frame)
-            }
-            await cameraEngine.setAutoFocus()
-            return results
-        } catch {
-            await cameraEngine.setAutoFocus()
-            throw error
-        }
+            },
+            restoreAutoFocus: { await cameraEngine.setAutoFocus() }
+        )
     }
 
     /// Inspects actual EXIF-oriented pixel dimensions directly from encoded image bytes
