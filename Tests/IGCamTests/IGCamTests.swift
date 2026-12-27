@@ -212,14 +212,18 @@ final class IGCamTests: XCTestCase {
         XCTAssertEqual(back.y, tap.y, accuracy: 0.5)
     }
 
-    func testPortraitWithoutDepthOrPersonMaskDoesNotInventFakeCircleBlur() {
+    func testPortraitWithoutDepthOrPersonMaskDoesNotInventFakeCircleBlur() throws {
         let engine = AGPortraitEngine()
+        let renderer = AGMetalRenderer()
         let src = CIImage(color: CIColor(red: 0.3, green: 0.6, blue: 0.9)).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64))
         var settings = AGPortraitSettings()
         settings.isEnabled = true
         settings.simulatedFStop = 1.4
         let out = engine.apply(src, settings: settings, depthMap: nil, personMask: nil)
         XCTAssertEqual(out.extent, src.extent)
+        let inPx = try XCTUnwrap(renderer.renderToRGBA8(src))
+        let outPx = try XCTUnwrap(renderer.renderToRGBA8(out))
+        XCTAssertEqual(inPx.bytes, outPx.bytes)
     }
 
     @MainActor

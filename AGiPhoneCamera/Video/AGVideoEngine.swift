@@ -496,6 +496,8 @@ public final class AGVideoEngine: ObservableObject {
             if srcW == cfg.width && srcH == cfg.height && srcFmt == cfg.pixelFormat {
                 bufferToAppend = pixelBuffer
             } else {
+                // Apple doc: adaptor.pixelBufferPool is nil until startSession(atSourceTime:) is called!
+                self.gate.ensureSessionStarted(writer: writer, at: presentationTime)
                 guard let pool = adaptor.pixelBufferPool else {
                     self.backpressure.recordVideoWriterBusyDrop()
                     return
@@ -616,6 +618,8 @@ public final class AGVideoEngine: ObservableObject {
                 self.reportWriterFailureIfNeeded(writer: writer, fallback: "Failed draining buffered audio sample.")
             }
             guard writer.status == .writing else { return }
+            // Apple doc: adaptor.pixelBufferPool is nil until startSession(atSourceTime:) is called!
+            self.gate.ensureSessionStarted(writer: writer, at: presentationTime)
             guard let pool = adaptor.pixelBufferPool else {
                 self.backpressure.recordVideoWriterBusyDrop()
                 return
@@ -718,7 +722,9 @@ public final class AGVideoEngine: ObservableObject {
                         self.backpressure.recordVideoWriterBusyDrops(dropped)
                         AGLogger.video.warning("Stop drain dropped \(dropped) buffered video frame(s) after writer stall/failure.")
                     }
-                    vIn.markAsFinished()
+                    if writer.status == .writing {
+                        vIn.markAsFinished()
+                    }
                     resumeIfBothDone()
                 }
 
@@ -730,7 +736,9 @@ public final class AGVideoEngine: ObservableObject {
                         self.backpressure.recordAudioWriterBusyDrops(dropped)
                         AGLogger.video.warning("Stop drain dropped \(dropped) buffered audio sample(s) after writer stall/failure.")
                     }
-                    aIn.markAsFinished()
+                    if writer.status == .writing {
+                        aIn.markAsFinished()
+                    }
                     resumeIfBothDone()
                 }
 
@@ -790,14 +798,17 @@ public final class AGVideoEngine: ObservableObject {
             }
         }
 
-        if !didStartSession {
-            writer.cancelWriting()
+        if !didStartSession || writer.status != .writing {
+            if writer.status == .writing {
+                writer.cancelWriting()
+            }
+            let errMsg = writer.error?.localizedDescription ?? (!didStartSession ? "No frames were recorded." : "Recording failed before finish.")
             try? FileManager.default.removeItem(at: outURL)
             gate.clear()
             assetWriter = nil
             recordingStats = backpressure.snapshot()
             isFinishing = false
-            lastError = "No frames were recorded."
+            lastError = errMsg
             return nil
         }
 

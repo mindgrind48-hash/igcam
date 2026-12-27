@@ -35,6 +35,10 @@ targets:
       - path: Vendor/StylePortCore/Resources/Profiles
         buildPhase: resources
         type: folder
+      - path: NOTICE.md
+        buildPhase: resources
+      - path: Vendor/StylePortCore/LICENSE
+        buildPhase: resources
     settings:
       base:
         PRODUCT_NAME: igcam
@@ -85,6 +89,7 @@ targets:
             UTTypeTagSpecification:
               public.filename-extension:
                 - cube
+        UTExportedTypeDeclarations:
           - UTTypeIdentifier: com.mindgrind.igcam.preset
             UTTypeDescription: "igcam Preset Config (.igcam)"
             UTTypeConformsTo:

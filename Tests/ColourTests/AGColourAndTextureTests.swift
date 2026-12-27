@@ -27,7 +27,7 @@ final class AGColourAndTextureTests: XCTestCase {
         return CIImage(cgImage: cg)
     }
 
-    func testAll20AGLooksRenderValidImagesAndMonochromeDesaturates() throws {
+    func testAll24AGLooksRenderValidImagesAndMonochromeDesaturates() throws {
         let src = makeColourPatch()
         XCTAssertEqual(AGColourLook.allCases.count, 24)
         for look in AGColourLook.allCases {
@@ -35,8 +35,12 @@ final class AGColourAndTextureTests: XCTestCase {
             let buf = try XCTUnwrap(renderer.renderToRGBA8(out), "Look \(look.rawValue) failed to render")
             XCTAssertEqual(buf.width, 32)
             if look.isMonochrome {
-                let px = (16 * 32 + 24) * 4
-                XCTAssertLessThan(abs(Int(buf.bytes[px]) - Int(buf.bytes[px + 2])), 6, "\(look.rawValue) must be monochrome")
+                for (x, y) in [(8, 8), (24, 16), (12, 26)] {
+                    let px = (y * 32 + x) * 4
+                    let r = Int(buf.bytes[px]), g = Int(buf.bytes[px + 1]), b = Int(buf.bytes[px + 2])
+                    XCTAssertLessThan(abs(r - b), 6, "\(look.rawValue) must be monochrome at (\(x),\(y))")
+                    XCTAssertLessThan(abs(r - g), 6, "\(look.rawValue) must be monochrome at (\(x),\(y))")
+                }
             }
         }
     }
