@@ -24,7 +24,7 @@ permissions:
 jobs:
   build-test-package:
     name: Build, Test & Package igcam.ipa
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 45
 
     steps:
