@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 public struct AGProDrawer: View {
     @EnvironmentObject private var appState: AppState
@@ -11,6 +12,7 @@ public struct AGProDrawer: View {
     @State private var focusSlider: Double = 0.5
     @State private var wbKelvin: Double = 5500
     @State private var wbTint: Double = 0
+    @State private var showFolderPicker = false
 
     public init() {}
 
@@ -60,14 +62,9 @@ public struct AGProDrawer: View {
                 }
                 .padding(.top, 2)
             }
-            .frame(maxHeight: 220)
         }
-        .padding(16)
-        .background(AGTheme.surface.opacity(0.96), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(AGTheme.glassBorder, lineWidth: 0.8)
-        )
+        .padding(.horizontal, 16)
+        .padding(.bottom, 14)
         .onAppear {
             isoSlider = Double(camera.currentISO)
             shutterLog = log2(max(camera.currentShutterSeconds, 1.0 / 64000.0))
@@ -299,28 +296,87 @@ public struct AGProDrawer: View {
             }.font(.system(size: 12)).foregroundStyle(AGTheme.bone)
 
             if appState.selectedMode == .video {
+                let isLockedDuringRec = appState.videoEngine.isRecording || appState.videoEngine.isFinishing
                 Divider().overlay(Color.white.opacity(0.1))
                 HStack {
                     Picker("Res", selection: $settings.videoResolution) {
                         ForEach(AGVideoResolution.allCases) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.segmented)
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(isLockedDuringRec)
+                    .onChange(of: settings.videoResolution) { _, res in
+                        guard !appState.videoEngine.isRecording && !appState.videoEngine.isFinishing else { return }
+                        camera.applyVideoColorProfile(settings.videoColorProfile, resolution: res, fps: settings.videoFPS, stabilizationEnabled: settings.videoStabilizationEnabled)
+                    }
                     Picker("FPS", selection: $settings.videoFPS) {
-                        ForEach([24, 30, 60, 120], id: \.self) { Text("\($0)").tag($0) }
-                    }.pickerStyle(.menu).tint(AGTheme.amber)
+                        ForEach(camera.availableVideoFPSOptions, id: \.self) { Text("\($0)fps").tag($0) }
+                    }
+                    .pickerStyle(.menu).tint(AGTheme.amber)
+                    .disabled(isLockedDuringRec)
+                    .onChange(of: settings.videoFPS) { _, fps in
+                        guard !appState.videoEngine.isRecording && !appState.videoEngine.isFinishing else { return }
+                        camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: fps, stabilizationEnabled: settings.videoStabilizationEnabled)
+                    }
+                }
+                if isLockedDuringRec {
+                    Text("Video format controls are locked while recording.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(AGTheme.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let warn = camera.lastVideoFormatWarning {
+                    Text(warn)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(AGTheme.danger)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 HStack {
                     Picker("Codec", selection: $settings.videoCodec) {
                         ForEach(AGVideoCodec.allCases) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.menu).tint(AGTheme.amber)
+                    }.pickerStyle(.menu).tint(AGTheme.amber).disabled(isLockedDuringRec)
                     Picker("Colour", selection: $settings.videoColorProfile) {
                         ForEach(AGVideoColorProfile.allCases) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.menu).tint(AGTheme.amber)
+                    }.pickerStyle(.menu).tint(AGTheme.amber).disabled(isLockedDuringRec)
                 }
                 .onChange(of: settings.videoColorProfile) { _, p in
-                    camera.applyVideoColorProfile(p, resolution: settings.videoResolution, fps: settings.videoFPS)
+                    guard !appState.videoEngine.isRecording && !appState.videoEngine.isFinishing else { return }
+                    camera.applyVideoColorProfile(p, resolution: settings.videoResolution, fps: settings.videoFPS, stabilizationEnabled: settings.videoStabilizationEnabled)
                 }
+                Toggle("Video Stabilization", isOn: $settings.videoStabilizationEnabled)
+                    .font(.system(size: 12)).foregroundStyle(AGTheme.bone).tint(AGTheme.amber)
+                    .disabled(isLockedDuringRec)
+                    .onChange(of: settings.videoStabilizationEnabled) { _, on in
+                        camera.setVideoStabilizationEnabled(on)
+                    }
+                Toggle("Bake Styles & Beauty into Video", isOn: $settings.applyEffectsToVideo)
+                    .font(.system(size: 12)).foregroundStyle(AGTheme.bone).tint(AGTheme.amber)
+                    .disabled(isLockedDuringRec)
                 Toggle("External Storage Recording", isOn: $settings.recordToExternalStorage)
                     .font(.system(size: 12)).foregroundStyle(AGTheme.bone).tint(AGTheme.amber)
+                    .disabled(isLockedDuringRec)
+                if settings.recordToExternalStorage {
+                    HStack {
+                        Text(settings.externalStoragePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "No folder chosen (temp fallback)")
+                            .font(.system(size: 10))
+                            .foregroundStyle(settings.externalStoragePath == nil ? AGTheme.danger : AGTheme.muted)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("Choose Folder") { showFolderPicker = true }
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(AGTheme.amber)
+                            .disabled(isLockedDuringRec)
+                    }
+                }
+            }
+        }
+        .fileImporter(isPresented: $showFolderPicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { res in
+            if case .success(let urls) = res, let folder = urls.first {
+                do {
+                    try settings.setExternalStorageFolder(folder)
+                    appState.showToast("External folder saved: \(folder.lastPathComponent)")
+                } catch {
+                    appState.showToast("Folder bookmark failed: \(error.localizedDescription)")
+                }
             }
         }
     }

@@ -21,6 +21,8 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     @Published public private(set) var frontSupportsDynamicAspectRatio: Bool = false
     @Published public private(set) var frontSupportsSmartFraming: Bool = false
     @Published public private(set) var activeDynamicAspectRatioLabel: String = "Default"
+    @Published public private(set) var activePreviewImageSize: CGSize = CGSize(width: 3, height: 4)
+    @Published public private(set) var activeVideoDimensions: CGSize = CGSize(width: 1920, height: 1080)
     @Published public private(set) var zoomFactor: CGFloat = 1.0
     @Published public private(set) var minZoomFactor: CGFloat = 1.0
     @Published public private(set) var maxZoomFactor: CGFloat = 10.0
@@ -51,6 +53,9 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     @Published public private(set) var previewFPS: Double = 0.0
     @Published public private(set) var droppedFrames: Int = 0
     @Published public private(set) var lastFrameError: String? = nil
+    @Published public private(set) var availableVideoFPSOptions: [Int] = [24, 30, 60, 120]
+    @Published public private(set) var lastVideoFormatWarning: String? = nil
+    @Published public private(set) var isConfiguringVideoFormat: Bool = false
 
     // Reticles (normalized 0...1 view coordinates)
     @Published public var focusPoint: CGPoint? = nil
@@ -67,12 +72,55 @@ public final class AGCameraEngine: NSObject, ObservableObject {
 
     // Frame consumer callback (for live preview, long exposure, panorama, video recording)
     nonisolated(unsafe) public var onVideoFrame: ((CVPixelBuffer, CMTime) -> Void)?
+    /// Raw zero-overhead frame callback used during video recording when GPU preview/effects are OFF.
+    nonisolated(unsafe) public var onRawVideoSample: ((CVPixelBuffer, CMTime) -> Void)?
     public var onAudioSample: ((CMSampleBuffer) -> Void)?
     nonisolated(unsafe) public var onDepthFrame: ((AVDepthData, CMTime) -> Void)?
-    /// When false (default stock iPhone Camera mode!), CPU histogram pixel loop is completely skipped!
-    nonisolated(unsafe) public var isHistogramEnabled: Bool = false
-    /// When false (default hardware preview mode!), `videoDataOutput` callbacks return immediately with 0% GPU/CPU cost.
-    nonisolated(unsafe) public var isLiveFrameProcessingEnabled: Bool = false
+    private struct FrameGateState {
+        var histogramEnabled = false
+        var liveFrameProcessingEnabled = false
+        var videoFrameDeliveryEnabled = false
+    }
+    private let frameGateLock = NSLock()
+    private var frameGateState = FrameGateState()
+
+    /// Lock-synchronized gate flags read by `videoDataQueue` and updated by `MainActor` (zero data races!).
+    nonisolated public var isHistogramEnabled: Bool {
+        get {
+            frameGateLock.lock()
+            defer { frameGateLock.unlock() }
+            return frameGateState.histogramEnabled
+        }
+        set {
+            frameGateLock.lock()
+            frameGateState.histogramEnabled = newValue
+            frameGateLock.unlock()
+        }
+    }
+    nonisolated public var isLiveFrameProcessingEnabled: Bool {
+        get {
+            frameGateLock.lock()
+            defer { frameGateLock.unlock() }
+            return frameGateState.liveFrameProcessingEnabled
+        }
+        set {
+            frameGateLock.lock()
+            frameGateState.liveFrameProcessingEnabled = newValue
+            frameGateLock.unlock()
+        }
+    }
+    nonisolated public var isVideoFrameDeliveryEnabled: Bool {
+        get {
+            frameGateLock.lock()
+            defer { frameGateLock.unlock() }
+            return frameGateState.videoFrameDeliveryEnabled
+        }
+        set {
+            frameGateLock.lock()
+            frameGateState.videoFrameDeliveryEnabled = newValue
+            frameGateLock.unlock()
+        }
+    }
     /// Hardware preview layer (bound directly to `RotationCoordinator` for 0%-GPU-heat stock preview!).
     public weak var attachedPreviewLayer: AVCaptureVideoPreviewLayer? {
         didSet {
@@ -160,7 +208,18 @@ public final class AGCameraEngine: NSObject, ObservableObject {
                 self.session.startRunning()
             }
             let running = self.session.isRunning
-            let report = AGCapabilityManager.shared.probeCapabilities(photoOutput: self.photoOutput)
+            let supportsCtrl: Bool
+            if #available(iOS 18.0, *) {
+                supportsCtrl = self.session.supportsControls
+            } else {
+                supportsCtrl = false
+            }
+            let activeID = self.currentDevice?.uniqueID
+            let report = AGCapabilityManager.shared.probeCapabilities(
+                photoOutput: self.photoOutput,
+                activeDeviceUniqueID: activeID,
+                sessionSupportsControls: supportsCtrl
+            )
             Task { @MainActor [weak self] in
                 self?.isRunning = running
                 self?.capabilityReport = report
@@ -219,9 +278,12 @@ public final class AGCameraEngine: NSObject, ObservableObject {
 
     private func configureSessionLocked(position: AVCaptureDevice.Position, lensID: String?) {
         session.beginConfiguration()
+        var setupSucceeded = false
         defer {
             session.commitConfiguration()
-            isConfigured = true
+            // Bug #5 fix: ONLY mark configured when essential camera discovery + input + outputs succeeded!
+            // If setup failed, leave `isConfigured = false` so subsequent retries can recover cleanly.
+            isConfigured = setupSucceeded
         }
 
         session.sessionPreset = .photo
@@ -266,6 +328,10 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
             photoOutput.isLivePhotoCaptureEnabled = photoOutput.isLivePhotoCaptureSupported
             photoOutput.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliverySupported
+            photoOutput.isPortraitEffectsMatteDeliveryEnabled = photoOutput.isPortraitEffectsMatteDeliverySupported
+            // Round-5 fix: keep deferred photo delivery OFF until didFinishCapturingDeferredPhotoProxy is implemented
+            // so Quality/48MP captures always deliver complete image data via didFinishProcessingPhoto.
+            photoOutput.isAutoDeferredPhotoDeliveryEnabled = false
             photoOutput.isResponsiveCaptureEnabled = photoOutput.isResponsiveCaptureSupported
             photoOutput.isFastCapturePrioritizationEnabled = photoOutput.isFastCapturePrioritizationSupported
             let mattes = photoOutput.availableSemanticSegmentationMatteTypes
@@ -275,6 +341,12 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         } else {
             photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
             photoOutput.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliverySupported
+            photoOutput.isPortraitEffectsMatteDeliveryEnabled = photoOutput.isPortraitEffectsMatteDeliverySupported
+            photoOutput.isAutoDeferredPhotoDeliveryEnabled = false
+            let mattes = photoOutput.availableSemanticSegmentationMatteTypes
+            if !mattes.isEmpty {
+                photoOutput.enabledSemanticSegmentationMatteTypes = mattes
+            }
         }
 
         if !session.outputs.contains(videoDataOutput), session.canAddOutput(videoDataOutput) {
@@ -325,6 +397,9 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         if maxDim.width > 0 {
             photoOutput.maxPhotoDimensions = maxDim
         }
+
+        // Essential camera input + photo & video outputs must all be attached to mark configured!
+        setupSucceeded = (activeInput != nil && session.outputs.contains(photoOutput) && session.outputs.contains(videoDataOutput))
 
         observeDeviceTelemetry(device)
         publishDeviceMetadata(device)
@@ -474,12 +549,21 @@ public final class AGCameraEngine: NSObject, ObservableObject {
                 default: desired = .ratio3x4
                 }
                 let chosen = supported.contains(desired) ? desired : (supported.first ?? desired)
+                let resolvedLabel: String
+                switch chosen {
+                case .ratio1x1: resolvedLabel = "1:1"
+                case .ratio3x4: resolvedLabel = "3:4"
+                case .ratio4x3: resolvedLabel = "4:3"
+                case .ratio9x16: resolvedLabel = "9:16"
+                case .ratio16x9: resolvedLabel = "16:9"
+                default: resolvedLabel = aspect.rawValue
+                }
                 do {
                     try device.lockForConfiguration()
                     device.setDynamicAspectRatio(chosen, completionHandler: nil)
                     device.unlockForConfiguration()
                     Task { @MainActor [weak self] in
-                        self?.activeDynamicAspectRatioLabel = aspect.rawValue
+                        self?.activeDynamicAspectRatioLabel = resolvedLabel
                     }
                 } catch {
                     AGLogger.camera.error("Dynamic aspect ratio error: \(error.localizedDescription)")
@@ -606,6 +690,12 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         let pos = device.position
         let maxDim = AGCapabilityManager.maxPhotoDimensions(for: device)
         let mp = Int((Double(maxDim.width) * Double(maxDim.height) / 1_000_000.0).rounded())
+        let vDims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        let rawPreviewSize = CGSize(width: CGFloat(vDims.width), height: CGFloat(vDims.height))
+        let snapped = (Int((currentRotationAngle / 90.0).rounded()) * 90 % 360 + 360) % 360
+        let orientedSize = (snapped == 90 || snapped == 270)
+            ? CGSize(width: rawPreviewSize.height, height: rawPreviewSize.width)
+            : rawPreviewSize
         var dynSupported = false
         var smartSupported = false
         if #available(iOS 26.0, *) {
@@ -617,6 +707,8 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             guard let self else { return }
             self.activePosition = pos
             self.activePhysicalCameraName = name
+            self.activePreviewImageSize = orientedSize
+            self.activeVideoDimensions = rawPreviewSize
             self.minISO = minIso
             self.maxISO = maxIso
             self.minShutterSeconds = max(1.0 / 64000.0, minDur)
@@ -754,6 +846,72 @@ public final class AGCameraEngine: NSObject, ObservableObject {
                 Task { @MainActor [weak self] in self?.exposureBias = clamped }
             } catch {
                 AGLogger.camera.error("EV bias error: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Restores the sensor's highest-resolution still-photo format when leaving Video mode.
+    public func restoreStillPhotoFormat() {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            self.session.beginConfiguration()
+            self.selectHighestResolutionPhotoFormatLocked(for: device)
+            let maxDim = AGCapabilityManager.maxPhotoDimensions(for: device)
+            if maxDim.width > 0 {
+                self.photoOutput.maxPhotoDimensions = maxDim
+            }
+            self.applyPreferredPixelFormat(prefer10Bit: false)
+            self.session.commitConfiguration()
+            self.publishDeviceMetadata(device)
+        }
+    }
+
+    /// Moves the physical focus actuator and genuinely awaits `setFocusModeLocked`'s completion handler
+    /// (with a safe 1.0s timeout fallback so cancelled/simulator calls never deadlock).
+    public func setManualFocusAndWait(lensPosition: Float) async {
+        isManualFocusActive = true
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            final class ResumeGate: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                private let cont: CheckedContinuation<Void, Never>
+                init(_ cont: CheckedContinuation<Void, Never>) { self.cont = cont }
+                func finish() {
+                    lock.lock()
+                    guard !resumed else {
+                        lock.unlock()
+                        return
+                    }
+                    resumed = true
+                    lock.unlock()
+                    cont.resume()
+                }
+            }
+            let gate = ResumeGate(cont)
+
+            // Safety timeout fallback in case hardware interrupts focus or Simulator skips callback
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.0) {
+                gate.finish()
+            }
+
+            sessionQueue.async { [weak self] in
+                guard let self, let device = self.currentDevice,
+                      device.isFocusModeSupported(.locked) else {
+                    gate.finish()
+                    return
+                }
+                let clamped = AGMath.clamp(lensPosition, min: 0.0, max: 1.0)
+                do {
+                    try device.lockForConfiguration()
+                    device.setFocusModeLocked(lensPosition: clamped) { _ in
+                        Task { @MainActor [weak self] in self?.currentLensPosition = clamped }
+                        gate.finish()
+                    }
+                    device.unlockForConfiguration()
+                } catch {
+                    AGLogger.camera.error("Manual focus error: \(error.localizedDescription)")
+                    gate.finish()
+                }
             }
         }
     }
@@ -922,70 +1080,143 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         }
     }
 
-    public func applyVideoColorProfile(_ profile: AGVideoColorProfile, resolution: AGVideoResolution, fps: Int) {
+    public func setVideoStabilizationEnabled(_ enabled: Bool) {
         sessionQueue.async { [weak self] in
-            guard let self, let device = self.currentDevice else { return }
-            let prefer10Bit = (profile != .sdr)
-            self.session.beginConfiguration()
-            defer { self.session.commitConfiguration() }
+            guard let self, let conn = self.videoDataOutput.connection(with: .video), conn.isVideoStabilizationSupported else { return }
+            conn.preferredVideoStabilizationMode = enabled ? .auto : .off
+        }
+    }
 
-            var bestFormat: AVCaptureDevice.Format?
-            for fmt in device.formats {
+    public func applyVideoColorProfile(_ profile: AGVideoColorProfile, resolution: AGVideoResolution, fps: Int, stabilizationEnabled: Bool = true) {
+        isConfiguringVideoFormat = true
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.applyVideoColorProfileLocked(profile: profile, resolution: resolution, fps: fps, stabilizationEnabled: stabilizationEnabled)
+        }
+    }
+
+    /// Configures and validates the requested video format synchronously on `sessionQueue`,
+    /// returning only after hardware format switching and warning publication complete.
+    public func applyVideoColorProfileAndWait(_ profile: AGVideoColorProfile, resolution: AGVideoResolution, fps: Int, stabilizationEnabled: Bool = true) async -> (ok: Bool, warning: String?) {
+        isConfiguringVideoFormat = true
+        return await withCheckedContinuation { (cont: CheckedContinuation<(ok: Bool, warning: String?), Never>) in
+            sessionQueue.async { [weak self] in
+                guard let self else {
+                    cont.resume(returning: (false, "Camera engine unavailable."))
+                    return
+                }
+                let result = self.applyVideoColorProfileLocked(profile: profile, resolution: resolution, fps: fps, stabilizationEnabled: stabilizationEnabled)
+                cont.resume(returning: result)
+            }
+        }
+    }
+
+    private func applyVideoColorProfileLocked(profile: AGVideoColorProfile, resolution: AGVideoResolution, fps: Int, stabilizationEnabled: Bool) -> (ok: Bool, warning: String?) {
+        guard let device = self.currentDevice else {
+            let msg = "Camera device not ready."
+            Task { @MainActor [weak self] in
+                self?.lastVideoFormatWarning = msg
+                self?.isConfiguringVideoFormat = false
+            }
+            return (false, msg)
+        }
+        let prefer10Bit = (profile != .sdr)
+        self.session.beginConfiguration()
+        defer { self.session.commitConfiguration() }
+
+        // Compute actually supported FPS values for this camera + resolution + color profile
+        // checking BOTH minFrameRate and maxFrameRate (so a 30-60fps format is NOT misreported as supporting 24fps!).
+        let candidateFPS = [24, 30, 60, 120]
+        let matchesRange: (AVCaptureDevice.Format, Int) -> Bool = { fmt, target in
+            fmt.videoSupportedFrameRateRanges.contains {
+                $0.minFrameRate <= Double(target) + 0.01 && $0.maxFrameRate >= Double(target) - 0.01
+            }
+        }
+        let matchesProfile: (AVCaptureDevice.Format) -> Bool = { fmt in
+            if profile == .appleLog2 {
+                if #available(iOS 26.0, *) { return fmt.supportedColorSpaces.contains(.appleLog2) }
+                return false
+            } else if profile == .appleLog {
+                return fmt.supportedColorSpaces.contains(.appleLog)
+            } else if profile == .hdrHLG {
+                return fmt.supportedColorSpaces.contains(.HLG_BT2020)
+            } else {
+                let sub = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
+                return sub == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+                       sub == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            }
+        }
+        let supportedFPS = candidateFPS.filter { target in
+            device.formats.contains { fmt in
                 let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
-                guard Int(dims.width) >= resolution.width && Int(dims.height) >= resolution.height else { continue }
-                let maxFPS = fmt.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 0
-                guard maxFPS >= Double(fps) else { continue }
+                guard Int(dims.width) >= resolution.width && Int(dims.height) >= resolution.height else { return false }
+                return matchesRange(fmt, target) && matchesProfile(fmt)
+            }
+        }
+
+        var bestFormat: AVCaptureDevice.Format?
+        for fmt in device.formats {
+            let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+            guard Int(dims.width) >= resolution.width && Int(dims.height) >= resolution.height else { continue }
+            guard matchesRange(fmt, fps) && matchesProfile(fmt) else { continue }
+            bestFormat = fmt
+            break
+        }
+
+        let warning: String?
+        if let fmt = bestFormat {
+            do {
+                try device.lockForConfiguration()
+                device.activeFormat = fmt
+                let targetDuration = CMTime(value: 1, timescale: CMTimeScale(max(24, fps)))
+                device.activeVideoMinFrameDuration = targetDuration
+                device.activeVideoMaxFrameDuration = targetDuration
 
                 if profile == .appleLog2 {
                     if #available(iOS 26.0, *), fmt.supportedColorSpaces.contains(.appleLog2) {
-                        bestFormat = fmt
-                        break
+                        device.activeColorSpace = .appleLog2
                     }
                 } else if profile == .appleLog, fmt.supportedColorSpaces.contains(.appleLog) {
-                    bestFormat = fmt
-                    break
+                    device.activeColorSpace = .appleLog
                 } else if profile == .hdrHLG, fmt.supportedColorSpaces.contains(.HLG_BT2020) {
-                    bestFormat = fmt
-                    break
-                } else if profile == .sdr {
-                    let subType = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
-                    if subType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
-                        bestFormat = fmt
-                        break
-                    }
+                    device.activeColorSpace = .HLG_BT2020
+                } else {
+                    device.activeColorSpace = .sRGB
                 }
+                device.unlockForConfiguration()
+                warning = nil
+            } catch {
+                AGLogger.video.error("Failed applying video format: \(error.localizedDescription)")
+                warning = "Failed to switch format: \(error.localizedDescription)"
             }
-
-            if let fmt = bestFormat {
-                do {
-                    try device.lockForConfiguration()
-                    device.activeFormat = fmt
-                    let targetDuration = CMTime(value: 1, timescale: CMTimeScale(max(24, fps)))
-                    device.activeVideoMinFrameDuration = targetDuration
-                    device.activeVideoMaxFrameDuration = targetDuration
-
-                    if profile == .appleLog2 {
-                        if #available(iOS 26.0, *), fmt.supportedColorSpaces.contains(.appleLog2) {
-                            device.activeColorSpace = .appleLog2
-                        }
-                    } else if profile == .appleLog, fmt.supportedColorSpaces.contains(.appleLog) {
-                        device.activeColorSpace = .appleLog
-                    } else if profile == .hdrHLG, fmt.supportedColorSpaces.contains(.HLG_BT2020) {
-                        device.activeColorSpace = .HLG_BT2020
-                    } else {
-                        device.activeColorSpace = .sRGB
-                    }
-                    device.unlockForConfiguration()
-                } catch {
-                    AGLogger.video.error("Failed applying video format: \(error.localizedDescription)")
-                }
-            }
-            self.applyPreferredPixelFormat(prefer10Bit: prefer10Bit)
+        } else {
+            let avail = supportedFPS.isEmpty ? "none for \(profile.rawValue)" : supportedFPS.map { "\($0)fps" }.joined(separator: "/")
+            warning = "\(resolution.rawValue) \(fps)fps \(profile.rawValue) unavailable on this lens (supported: \(avail))."
+            AGLogger.video.warning("\(warning ?? "")")
         }
+
+        if let conn = self.videoDataOutput.connection(with: .video), conn.isVideoStabilizationSupported {
+            conn.preferredVideoStabilizationMode = stabilizationEnabled ? .auto : .off
+        }
+
+        let finalOptions = supportedFPS.isEmpty ? [24, 30] : supportedFPS
+        Task { @MainActor [weak self] in
+            self?.availableVideoFPSOptions = finalOptions.contains(fps) ? finalOptions : (finalOptions + [fps]).sorted()
+            self?.lastVideoFormatWarning = warning
+            self?.isConfiguringVideoFormat = false
+        }
+
+        self.applyPreferredPixelFormat(prefer10Bit: prefer10Bit)
+        self.publishDeviceMetadata(device)
+        return (warning == nil, warning)
     }
 
     public func currentDeviceSnapshot() -> AVCaptureDevice? {
         currentDevice
+    }
+
+    public func currentSupportedMaxPhotoDimensions() -> [CMVideoDimensions] {
+        currentDevice?.activeFormat.supportedMaxPhotoDimensions ?? []
     }
 }
 
@@ -997,16 +1228,25 @@ extension AGCameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptur
             Task { @MainActor [weak self] in self?.onAudioSample?(sampleBuffer) }
             return
         }
-        // Zero-overhead gate: when no GPU effect, histogram, recording, or stacking is active,
-        // skip BOTH CPU histogram pixel scanning AND frame callback dispatch completely!
-        if !isLiveFrameProcessingEnabled && !isHistogramEnabled {
+        // Zero-overhead gate: read lock-synchronized flags once per sample buffer
+        frameGateLock.lock()
+        let deliverRaw = frameGateState.videoFrameDeliveryEnabled
+        let processLive = frameGateState.liveFrameProcessingEnabled
+        let runHist = frameGateState.histogramEnabled
+        frameGateLock.unlock()
+
+        if !deliverRaw && !processLive && !runHist {
             return
         }
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
-        if isHistogramEnabled {
+        if deliverRaw {
+            onRawVideoSample?(pixelBuffer, pts)
+        }
+
+        if runHist {
             frameCounter += 1
             let now = CFAbsoluteTimeGetCurrent()
             let elapsed = now - fpsWindowStart
@@ -1022,7 +1262,7 @@ extension AGCameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptur
             }
         }
 
-        if isLiveFrameProcessingEnabled {
+        if processLive {
             onVideoFrame?(pixelBuffer, pts)
         }
     }

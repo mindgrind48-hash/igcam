@@ -100,6 +100,16 @@ public enum AGMath {
         }
     }
 
+    /// Trims symmetric EV bracket offsets around the center (`0 EV`) exposure so hardware
+    /// limits never drop all `+EV` highlight or `-EV` shadow frames.
+    public static func trimBracketOffsetsBalanced(_ offsets: [Float], maxCount: Int) -> [Float] {
+        guard maxCount > 0, offsets.count > maxCount else { return offsets }
+        let mid = offsets.count / 2
+        if maxCount == 1 { return [offsets[mid]] }
+        let start = clamp(mid - maxCount / 2, min: 0, max: offsets.count - maxCount)
+        return Array(offsets[start..<(start + maxCount)])
+    }
+
     /// Evaluates a monotonic cubic Hermite spline (Catmull-Rom clamped) across 5 normalized control points.
     public static func evaluateToneCurve(x: Double, points: [Double]) -> Double {
         guard points.count >= 2 else { return clamp(x, min: 0, max: 1) }
@@ -163,6 +173,116 @@ public enum AGMath {
     @inlinable
     public static func luminance(r: Double, g: Double, b: Double) -> Double {
         0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    /// Computes the exact rendered frame rectangle of an image inside a container view
+    /// under either `.fit` (letterboxed, no crop) or `.fill` (full-bleed, cropped).
+    public static func imageDisplayRect(
+        imageSize: CGSize,
+        containerSize: CGSize,
+        fitMode: IGPreviewFitMode
+    ) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0,
+              containerSize.width > 0, containerSize.height > 0 else {
+            return CGRect(origin: .zero, size: containerSize)
+        }
+        let scaleX = containerSize.width / imageSize.width
+        let scaleY = containerSize.height / imageSize.height
+        let scale = (fitMode == .fit) ? min(scaleX, scaleY) : max(scaleX, scaleY)
+        let w = imageSize.width * scale
+        let h = imageSize.height * scale
+        return CGRect(
+            x: (containerSize.width - w) * 0.5,
+            y: (containerSize.height - h) * 0.5,
+            width: w,
+            height: h
+        )
+    }
+
+    /// Converts a UI tap point inside `containerSize` into normalized image coordinates (`0...1`),
+    /// accounting accurately for `.fit` letterboxing and `.fill` cropping!
+    /// Returns `nil` when a tap lands inside black letterbox bars in `.fit` mode.
+    public static func normalizedImagePoint(
+        fromViewTap tap: CGPoint,
+        imageSize: CGSize,
+        containerSize: CGSize,
+        fitMode: IGPreviewFitMode
+    ) -> CGPoint? {
+        let rect = imageDisplayRect(imageSize: imageSize, containerSize: containerSize, fitMode: fitMode)
+        guard rect.width > 0, rect.height > 0 else { return nil }
+        let nx = (tap.x - rect.minX) / rect.width
+        let ny = (tap.y - rect.minY) / rect.height
+        if fitMode == .fit && (nx < 0.0 || nx > 1.0 || ny < 0.0 || ny > 1.0) {
+            return nil
+        }
+        return CGPoint(
+            x: clamp(Double(nx), min: 0.0, max: 1.0),
+            y: clamp(Double(ny), min: 0.0, max: 1.0)
+        )
+    }
+
+    /// Inverse of `normalizedImagePoint`: maps a normalized image coordinate (`0...1`)
+    /// back onto exact screen coordinates inside `containerSize` so focus reticles stay locked to the subject.
+    public static func viewPoint(
+        fromNormalizedImagePoint norm: CGPoint,
+        imageSize: CGSize,
+        containerSize: CGSize,
+        fitMode: IGPreviewFitMode
+    ) -> CGPoint {
+        let rect = imageDisplayRect(imageSize: imageSize, containerSize: containerSize, fitMode: fitMode)
+        return CGPoint(
+            x: rect.minX + clamp(norm.x, min: 0.0, max: 1.0) * rect.width,
+            y: rect.minY + clamp(norm.y, min: 0.0, max: 1.0) * rect.height
+        )
+    }
+
+    /// Maps a UI tap point inside a *cropped* preview rectangle (when `aspectRatio` differs from sensor ratio)
+    /// accurately back to uncropped normalized sensor image coordinates (`0...1`).
+    /// Returns `nil` when tapping outside the active cropped frame in `.fit` mode.
+    public static func cropAwareNormalizedImagePoint(
+        fromViewTap tap: CGPoint,
+        imageSize: CGSize,
+        aspectRatio: Double?,
+        containerSize: CGSize,
+        fitMode: IGPreviewFitMode
+    ) -> CGPoint? {
+        guard let aspectRatio, aspectRatio > 0, imageSize.width > 0, imageSize.height > 0 else {
+            return normalizedImagePoint(fromViewTap: tap, imageSize: imageSize, containerSize: containerSize, fitMode: fitMode)
+        }
+        let crop = aspectCropRect(for: imageSize, aspectRatio: aspectRatio)
+        let displayRect = imageDisplayRect(imageSize: crop.size, containerSize: containerSize, fitMode: fitMode)
+        guard displayRect.width > 0, displayRect.height > 0 else { return nil }
+        let cx = (tap.x - displayRect.minX) / displayRect.width
+        let cy = (tap.y - displayRect.minY) / displayRect.height
+        if fitMode == .fit && (cx < 0.0 || cx > 1.0 || cy < 0.0 || cy > 1.0) {
+            return nil
+        }
+        let clampedX = clamp(Double(cx), min: 0.0, max: 1.0)
+        let clampedY = clamp(Double(cy), min: 0.0, max: 1.0)
+        let imgX = (Double(crop.minX) + clampedX * Double(crop.width)) / Double(imageSize.width)
+        let imgY = (Double(crop.minY) + clampedY * Double(crop.height)) / Double(imageSize.height)
+        return CGPoint(x: clamp(imgX, min: 0.0, max: 1.0), y: clamp(imgY, min: 0.0, max: 1.0))
+    }
+
+    /// Inverse of `cropAwareNormalizedImagePoint` so focus/exposure reticles stay aligned on cropped previews.
+    public static func cropAwareViewPoint(
+        fromNormalizedImagePoint norm: CGPoint,
+        imageSize: CGSize,
+        aspectRatio: Double?,
+        containerSize: CGSize,
+        fitMode: IGPreviewFitMode
+    ) -> CGPoint {
+        guard let aspectRatio, aspectRatio > 0, imageSize.width > 0, imageSize.height > 0 else {
+            return viewPoint(fromNormalizedImagePoint: norm, imageSize: imageSize, containerSize: containerSize, fitMode: fitMode)
+        }
+        let crop = aspectCropRect(for: imageSize, aspectRatio: aspectRatio)
+        let displayRect = imageDisplayRect(imageSize: crop.size, containerSize: containerSize, fitMode: fitMode)
+        let cx = (Double(norm.x) * Double(imageSize.width) - Double(crop.minX)) / max(Double(crop.width), 1.0)
+        let cy = (Double(norm.y) * Double(imageSize.height) - Double(crop.minY)) / max(Double(crop.height), 1.0)
+        return CGPoint(
+            x: displayRect.minX + clamp(cx, min: 0.0, max: 1.0) * Double(displayRect.width),
+            y: displayRect.minY + clamp(cy, min: 0.0, max: 1.0) * Double(displayRect.height)
+        )
     }
 
     /// Maps a normalized UI viewfinder coordinate (`x, y` in `0...1`, top-left origin)

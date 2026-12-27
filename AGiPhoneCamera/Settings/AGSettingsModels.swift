@@ -9,27 +9,42 @@ public enum AGCameraMode: String, CaseIterable, Identifiable, Codable, Sendable 
     case nightSight = "Night Sight"
     case astro = "Astro"
     case actionPan = "Action Pan"
-    case night = "Night"
     case macro = "Macro"
     case longExposure = "Long Exp"
     case panorama = "Pano"
     case video = "Video"
-    case pro = "Pro"
 
     public var id: String { rawValue }
+
+    /// Backward-compatible decoding for legacy saved presets that referenced removed `"Night"` or `"Pro"` modes.
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        switch raw {
+        case "Night":
+            self = .nightSight
+        case "Pro":
+            self = .photo
+        default:
+            guard let mode = AGCameraMode(rawValue: raw) else {
+                throw DecodingError.dataCorrupted(
+                    DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Unknown AGCameraMode: \(raw)")
+                )
+            }
+            self = mode
+        }
+    }
+
     public var systemImage: String {
         switch self {
         case .photo: return "camera"
         case .portrait: return "person.crop.rectangle"
-        case .nightSight: return "moon.fill"
+        case .nightSight: return "moon.stars"
         case .astro: return "sparkles"
         case .actionPan: return "figure.run.motion"
-        case .night: return "moon.stars"
         case .macro: return "camera.macro"
         case .longExposure: return "slowmo"
         case .panorama: return "pano"
         case .video: return "video"
-        case .pro: return "dial.high"
         }
     }
 }
@@ -153,6 +168,13 @@ public enum AGFaceRetouchPreset: String, CaseIterable, Identifiable, Codable, Se
 public enum IGPreviewFitMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case fit = "Fit"
     case fill = "Fill"
+
+    public var id: String { rawValue }
+}
+
+public enum IGControlPanelPlacement: String, CaseIterable, Identifiable, Codable, Sendable {
+    case bottom = "Bottom"
+    case top = "Top"
 
     public var id: String { rawValue }
 }
@@ -687,6 +709,25 @@ public struct AGOverlaySettings: Codable, Equatable, Sendable {
     public var showFocusLoupe: Bool = false
 
     public init() {}
+}
+
+/// Single centralized capture snapshot shared across live preview, still capture, and saving
+/// so resolution, aspect ratio, format, processing, and Styles 3 settings never drift out of sync.
+public struct IGCaptureConfiguration: Codable, Equatable, Sendable {
+    public var mode: AGCameraMode
+    public var format: AGCaptureFormat
+    public var resolution: AGResolutionPreference
+    public var aspectRatio: AGAspectRatio
+    public var fitMode: IGPreviewFitMode
+    public var flashMode: AGFlashMode
+    public var livePhotoEnabled: Bool
+    public var zeroShutterLag: Bool
+    public var autoUnlockStyles3: Bool
+    public var upscaleFrontTo24MP: Bool
+    public var mirrorFrontCamera: Bool
+    public var exposureBracketCount: Int
+    public var nightDenoiseStrength: Float
+    public var renderConfig: AGRenderConfiguration
 }
 
 /// Shareable GCam-XML-style `.igcam` JSON preset container.

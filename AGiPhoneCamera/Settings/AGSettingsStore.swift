@@ -35,8 +35,14 @@ public final class AGSettingsStore: ObservableObject {
     @Published public var videoColorProfile: AGVideoColorProfile = .sdr
     @Published public var videoStabilizationEnabled: Bool = true
     @Published public var videoLiveBeautyEnabled: Bool = false
+    /// When false (default), original camera buffers go straight to AVAssetWriter for max 4K60/120 performance.
+    /// When true, active styles/LUTs/beauty are rendered into the recorded video stream.
+    @Published public var applyEffectsToVideo: Bool = false
+    @Published public var controlPanelPlacement: IGControlPanelPlacement = .bottom
     @Published public var recordToExternalStorage: Bool = false
     @Published public var externalStoragePath: String? = nil
+    @Published public var externalStorageBookmark: Data? = nil
+    private var activeSecurityScopedURL: URL? = nil
     @Published public var savedCameraPresets: [AGCameraPreset] = []
     @Published public var savedRecipes: [AGFilmRecipe] = []
     @Published public var favoriteLookIDs: Set<String> = []
@@ -48,6 +54,36 @@ public final class AGSettingsStore: ObservableObject {
     private let persistKey = "ig.persistSettingsAcrossLaunches.v1"
     private let overlaysKey = "ig.savedOverlays.v1"
     private let styles3Key = "ig.autoUnlockStyles3.v1"
+    private let prefsKey = "ig.savedCameraPrefs.v1"
+
+    private struct SavedCameraPrefs: Codable {
+        var captureFormat: AGCaptureFormat
+        var aspectRatio: AGAspectRatio
+        var resolution: AGResolutionPreference
+        var livePhotoEnabled: Bool
+        var timerSeconds: Int
+        var preserveOriginals: Bool
+        var mirrorFrontCamera: Bool
+        var previewFitMode: IGPreviewFitMode
+        var centerStage: IGCenterStageSettings
+        var useZeroShutterLag: Bool
+        var astroMaxSeconds: Double
+        var topShotEnabled: Bool
+        var exposureBracketCount: Int
+        var focusBracketCount: Int
+        var longExposureDurationSeconds: Double
+        var longExposureMode: AGLongExposureMode
+        var videoResolution: AGVideoResolution
+        var videoFPS: Int
+        var videoCodec: AGVideoCodec
+        var videoColorProfile: AGVideoColorProfile
+        var videoStabilizationEnabled: Bool
+        var applyEffectsToVideo: Bool?
+        var controlPanelPlacement: IGControlPanelPlacement?
+        var recordToExternalStorage: Bool?
+        var externalStoragePath: String?
+        var externalStorageBookmark: Data?
+    }
 
     /// True ONLY when live viewfinder needs GPU Core Image / Metal shaders.
     /// When false, camera uses Apple's native hardware `AVCaptureVideoPreviewLayer` (ice-cold, 60fps!).
@@ -96,6 +132,35 @@ public final class AGSettingsStore: ObservableObject {
             if defaults.object(forKey: styles3Key) != nil {
                 autoUnlockStyles3OnSave = defaults.bool(forKey: styles3Key)
             }
+            if let data = defaults.data(forKey: prefsKey),
+               let p = try? decoder.decode(SavedCameraPrefs.self, from: data) {
+                captureFormat = p.captureFormat
+                aspectRatio = p.aspectRatio
+                resolution = p.resolution
+                livePhotoEnabled = p.livePhotoEnabled
+                timerSeconds = p.timerSeconds
+                preserveOriginals = p.preserveOriginals
+                mirrorFrontCamera = p.mirrorFrontCamera
+                previewFitMode = p.previewFitMode
+                centerStage = p.centerStage
+                useZeroShutterLag = p.useZeroShutterLag
+                astroMaxSeconds = p.astroMaxSeconds
+                topShotEnabled = p.topShotEnabled
+                exposureBracketCount = p.exposureBracketCount
+                focusBracketCount = p.focusBracketCount
+                longExposureDurationSeconds = p.longExposureDurationSeconds
+                longExposureMode = p.longExposureMode
+                videoResolution = p.videoResolution
+                videoFPS = p.videoFPS
+                videoCodec = p.videoCodec
+                videoColorProfile = p.videoColorProfile
+                videoStabilizationEnabled = p.videoStabilizationEnabled
+                applyEffectsToVideo = p.applyEffectsToVideo ?? false
+                controlPanelPlacement = p.controlPanelPlacement ?? .bottom
+                recordToExternalStorage = p.recordToExternalStorage ?? false
+                externalStoragePath = p.externalStoragePath
+                externalStorageBookmark = p.externalStorageBookmark
+            }
         } else {
             renderConfig = .stockDefault
             overlays = AGOverlaySettings()
@@ -113,6 +178,37 @@ public final class AGSettingsStore: ObservableObject {
             if let data = try? encoder.encode(overlays) {
                 defaults.set(data, forKey: overlaysKey)
             }
+            let prefs = SavedCameraPrefs(
+                captureFormat: captureFormat,
+                aspectRatio: aspectRatio,
+                resolution: resolution,
+                livePhotoEnabled: livePhotoEnabled,
+                timerSeconds: timerSeconds,
+                preserveOriginals: preserveOriginals,
+                mirrorFrontCamera: mirrorFrontCamera,
+                previewFitMode: previewFitMode,
+                centerStage: centerStage,
+                useZeroShutterLag: useZeroShutterLag,
+                astroMaxSeconds: astroMaxSeconds,
+                topShotEnabled: topShotEnabled,
+                exposureBracketCount: exposureBracketCount,
+                focusBracketCount: focusBracketCount,
+                longExposureDurationSeconds: longExposureDurationSeconds,
+                longExposureMode: longExposureMode,
+                videoResolution: videoResolution,
+                videoFPS: videoFPS,
+                videoCodec: videoCodec,
+                videoColorProfile: videoColorProfile,
+                videoStabilizationEnabled: videoStabilizationEnabled,
+                applyEffectsToVideo: applyEffectsToVideo,
+                controlPanelPlacement: controlPanelPlacement,
+                recordToExternalStorage: recordToExternalStorage,
+                externalStoragePath: externalStoragePath,
+                externalStorageBookmark: externalStorageBookmark
+            )
+            if let data = try? encoder.encode(prefs) {
+                defaults.set(data, forKey: prefsKey)
+            }
         }
         if let data = try? encoder.encode(savedRecipes) {
             defaults.set(data, forKey: recipesKey)
@@ -122,6 +218,58 @@ public final class AGSettingsStore: ObservableObject {
         }
         defaults.set(hapticsEnabled, forKey: "ag.hapticsEnabled")
         AGHaptics.isEnabled = hapticsEnabled
+    }
+
+    /// Stores a security-scoped bookmark for the selected external folder so access survives app relaunches.
+    public func setExternalStorageFolder(_ url: URL) throws {
+        let sameURL = (activeSecurityScopedURL?.standardizedFileURL == url.standardizedFileURL)
+        if !sameURL {
+            if let prev = activeSecurityScopedURL {
+                prev.stopAccessingSecurityScopedResource()
+                activeSecurityScopedURL = nil
+            }
+            if url.startAccessingSecurityScopedResource() {
+                activeSecurityScopedURL = url
+            }
+        }
+        let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        externalStorageBookmark = bookmark
+        externalStoragePath = url.path
+        save()
+    }
+
+    /// Resolves and activates the persisted external storage folder bookmark without accumulating
+    /// unbalanced `startAccessingSecurityScopedResource()` calls for the same URL.
+    public func resolveExternalStorageURL() -> (url: URL?, warning: String?) {
+        guard recordToExternalStorage else { return (nil, nil) }
+        if let data = externalStorageBookmark {
+            var stale = false
+            if let resolved = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
+                let alreadyActive = (activeSecurityScopedURL?.standardizedFileURL == resolved.standardizedFileURL)
+                if !alreadyActive {
+                    if let prev = activeSecurityScopedURL {
+                        prev.stopAccessingSecurityScopedResource()
+                        activeSecurityScopedURL = nil
+                    }
+                    if resolved.startAccessingSecurityScopedResource() {
+                        activeSecurityScopedURL = resolved
+                    }
+                }
+                if stale {
+                    externalStorageBookmark = try? resolved.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+                    save()
+                }
+                if FileManager.default.isWritableFile(atPath: resolved.path) {
+                    return (resolved, nil)
+                }
+                return (nil, "External folder is not writable; saving internally.")
+            }
+            return (nil, "External folder bookmark expired; re-select folder.")
+        }
+        if let path = externalStoragePath, FileManager.default.isWritableFile(atPath: path) {
+            return (URL(fileURLWithPath: path), nil)
+        }
+        return (nil, "No external folder selected; saving internally.")
     }
 
     /// Resets ONLY filters, looks, texture, tone, grain, curves, and active LUTs back to zero.
@@ -166,11 +314,59 @@ public final class AGSettingsStore: ObservableObject {
         persistSettingsAcrossLaunches = false
         useZeroShutterLag = true
         topShotEnabled = false
+        videoResolution = .k4
+        videoFPS = 30
+        videoCodec = .hevc
+        videoColorProfile = .sdr
+        videoStabilizationEnabled = true
+        videoLiveBeautyEnabled = false
+        applyEffectsToVideo = false
+        controlPanelPlacement = .bottom
+        recordToExternalStorage = false
+        externalStoragePath = nil
+        externalStorageBookmark = nil
+        if let prev = activeSecurityScopedURL {
+            prev.stopAccessingSecurityScopedResource()
+            activeSecurityScopedURL = nil
+        }
+        astroMaxSeconds = 24.0
+        longExposureDurationSeconds = 4.0
+        longExposureMode = .waterSmoothing
+        exposureBracketCount = 3
+        focusBracketCount = 5
+        intervalometerSeconds = 3.0
+        intervalometerCount = 5
+        preserveOriginals = true
+        hapticsEnabled = true
+        AGHaptics.isEnabled = true
         defaults.removeObject(forKey: configKey)
         defaults.removeObject(forKey: overlaysKey)
         defaults.removeObject(forKey: styles3Key)
+        defaults.removeObject(forKey: prefsKey)
         defaults.set(false, forKey: persistKey)
         save()
+    }
+
+    /// Produces a single centralized capture snapshot used by preview, capture, and final save.
+    public func currentCaptureConfiguration(mode: AGCameraMode, flashMode: AGFlashMode) -> IGCaptureConfiguration {
+        var cfg = renderConfig
+        cfg.cropAspectRatio = aspectRatio
+        return IGCaptureConfiguration(
+            mode: mode,
+            format: captureFormat,
+            resolution: resolution,
+            aspectRatio: aspectRatio,
+            fitMode: previewFitMode,
+            flashMode: flashMode,
+            livePhotoEnabled: livePhotoEnabled,
+            zeroShutterLag: useZeroShutterLag,
+            autoUnlockStyles3: autoUnlockStyles3OnSave,
+            upscaleFrontTo24MP: centerStage.upscaleFrontTo24MPIfCapped,
+            mirrorFrontCamera: mirrorFrontCamera,
+            exposureBracketCount: exposureBracketCount,
+            nightDenoiseStrength: (mode == .nightSight) ? 0.50 : 0.0,
+            renderConfig: cfg
+        )
     }
 
     public func applyProcessingMode(_ mode: AGProcessingMode) {

@@ -95,13 +95,8 @@ public struct AGBeautyDrawer: View {
                 .opacity(settings.renderConfig.beauty.isEnabled ? 1.0 : 0.45)
                 .disabled(!settings.renderConfig.beauty.isEnabled)
             }
-            .frame(maxHeight: 220)
         }
-        .padding(16)
-        .background(AGTheme.surface.opacity(0.96), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(AGTheme.glassBorder, lineWidth: 0.8)
-        )
+        .padding(.horizontal, 16)
+        .padding(.bottom, 14)
     }
 }

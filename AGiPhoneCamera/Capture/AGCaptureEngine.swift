@@ -10,8 +10,10 @@ public struct AGCapturedFrameData: Sendable {
     public let rawDNGData: Data?
     public let livePhotoMovieURL: URL?
     public let depthData: AVDepthData?
+    public let portraitEffectsMatte: AVPortraitEffectsMatte?
     public let skinMatteCIImage: CIImage?
     public let hairMatteCIImage: CIImage?
+    public let portraitMatteCIImage: CIImage?
     public let metadata: [String: Any]
     public let formatUsed: AGCaptureFormat
     public let wasFallbackFromRAW: Bool
@@ -55,7 +57,8 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         livePhoto: Bool,
         zeroShutterLag: Bool,
         enableDepth: Bool,
-        embedSemanticMattes: Bool = false
+        embedSemanticMattes: Bool = false,
+        supportedDimensions: [CMVideoDimensions] = []
     ) async throws -> AGCapturedFrameData {
         var resolvedFormat = format
         var fellBack = false
@@ -122,16 +125,32 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         case .on: settings.flashMode = photoOutput.supportedFlashModes.contains(.on) ? .on : .off
         }
 
+        // Bug #1 fix: actually apply requested 12MP / 24MP / 48MP resolution to `settings.maxPhotoDimensions`!
+        let ceiling = photoOutput.maxPhotoDimensions
+        if let targetDims = AGCapabilityManager.bestPhotoDimensions(
+            from: supportedDimensions,
+            preference: resolution,
+            outputCeiling: ceiling
+        ) {
+            settings.maxPhotoDimensions = targetDims
+        } else if ceiling.width > 0 && ceiling.height > 0 {
+            settings.maxPhotoDimensions = ceiling
+        }
+
         // Quality prioritization
         settings.photoQualityPrioritization = zeroShutterLag && !format.isRAW ? .speed : photoOutput.maxPhotoQualityPrioritization
 
-        // Depth & semantic mattes (critical: embed semantic mattes even outside Portrait mode
-        // when Styles 3 Photos unlock is enabled on HEIF so Apple Photos gets real skin/face/hair mattes!
-        // Never request semantic mattes on RAW/JPEG settings to avoid AVFoundation exceptions.)
+        // Depth, PortraitEffectsMatte & semantic mattes (critical for native Apple Photos Depth/ƒ slider & Styles 3!)
+        // Never request semantic/portrait mattes on RAW/JPEG settings to avoid AVFoundation exceptions.
         let allowMattes = !resolvedFormat.isRAW && resolvedFormat != .jpeg
         if allowMattes && (enableDepth || embedSemanticMattes) {
             if enableDepth && photoOutput.isDepthDataDeliverySupported && photoOutput.isDepthDataDeliveryEnabled {
                 settings.isDepthDataDeliveryEnabled = true
+                settings.embedsDepthDataInPhoto = true
+            }
+            if enableDepth && photoOutput.isPortraitEffectsMatteDeliverySupported && photoOutput.isPortraitEffectsMatteDeliveryEnabled {
+                settings.isPortraitEffectsMatteDeliveryEnabled = true
+                settings.embedsPortraitEffectsMatteInPhoto = true
             }
             let mattes = photoOutput.enabledSemanticSegmentationMatteTypes
             if !mattes.isEmpty {
@@ -166,15 +185,17 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Captures a genuine multi-frame exposure bracket for AG Smart HDR Fusion.
+    /// Captures a genuine multi-frame exposure bracket for IG Smart HDR Fusion, honoring requested 12/24/48MP resolution.
     public func captureExposureBracket(
         frameCount: Int,
         spreadEV: Double,
-        preferRAW: Bool
+        preferRAW: Bool,
+        resolution: AGResolutionPreference = .balanced24MP,
+        supportedDimensions: [CMVideoDimensions] = []
     ) async throws -> [AGCapturedFrameData] {
         let offsets = AGMath.bracketEVOffsets(count: frameCount, spreadEV: spreadEV)
         let maxBracket = photoOutput.maxBracketedCapturePhotoCount
-        let trimmedOffsets = Array(offsets.prefix(max(1, maxBracket)))
+        let trimmedOffsets = AGMath.trimBracketOffsetsBalanced(offsets, maxCount: max(1, maxBracket))
         let bracketSettings: [AVCaptureAutoExposureBracketedStillImageSettings] = trimmedOffsets.map {
             AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(exposureTargetBias: $0)
         }
@@ -189,6 +210,17 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
             processedFormat: processedFmt,
             bracketedSettings: bracketSettings
         )
+        // Bug #4 fix: apply requested 12/24/48MP resolution to exposure brackets too!
+        let ceiling = photoOutput.maxPhotoDimensions
+        if let targetDims = AGCapabilityManager.bestPhotoDimensions(
+            from: supportedDimensions,
+            preference: resolution,
+            outputCeiling: ceiling
+        ) {
+            settings.maxPhotoDimensions = targetDims
+        } else if ceiling.width > 0 && ceiling.height > 0 {
+            settings.maxPhotoDimensions = ceiling
+        }
         settings.isLensStabilizationEnabled = photoOutput.isLensStabilizationDuringBracketedCaptureSupported
 
         return try await withCheckedThrowingContinuation { continuation in
@@ -205,7 +237,8 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Captures a focus-bracket sequence stepping `lensPosition` from `near` to `far`.
+    /// Captures a focus-bracket sequence stepping `lensPosition` from `near` to `far`,
+    /// always restoring autofocus even if any capture throws an error.
     public func captureFocusBracket(
         cameraEngine: AGCameraEngine,
         steps: Int,
@@ -214,31 +247,58 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
     ) async throws -> [AGCapturedFrameData] {
         let safeSteps = max(2, min(steps, 12))
         var results: [AGCapturedFrameData] = []
-        for i in 0..<safeSteps {
-            let t = Float(i) / Float(safeSteps - 1)
-            let pos = nearPosition + (farPosition - nearPosition) * t
-            await cameraEngine.setManualFocus(lensPosition: pos)
-            try await Task.sleep(nanoseconds: 140_000_000) // Allow lens actuator to settle
-            let frame = try await capturePhoto(
-                format: .heif,
-                resolution: .standard12MP,
-                flashMode: .off,
-                livePhoto: false,
-                zeroShutterLag: false,
-                enableDepth: false
-            )
-            results.append(frame)
+        do {
+            for i in 0..<safeSteps {
+                let t = Float(i) / Float(safeSteps - 1)
+                let pos = nearPosition + (farPosition - nearPosition) * t
+                await cameraEngine.setManualFocusAndWait(lensPosition: pos)
+                try await Task.sleep(nanoseconds: 180_000_000) // Allow lens actuator to physically settle
+                let frame = try await capturePhoto(
+                    format: .heif,
+                    resolution: .standard12MP,
+                    flashMode: .off,
+                    livePhoto: false,
+                    zeroShutterLag: false,
+                    enableDepth: false
+                )
+                results.append(frame)
+            }
+            await cameraEngine.setAutoFocus()
+            return results
+        } catch {
+            await cameraEngine.setAutoFocus()
+            throw error
         }
-        await cameraEngine.setAutoFocus()
-        return results
     }
 
-    /// Encodes a `CIImage` to TIFF / JPEG / HEIF bytes via `ImageIO`, preserving colour space & metadata.
+    /// Inspects actual EXIF-oriented pixel dimensions directly from encoded image bytes
+    /// without decoding the full bitmap (used for exact crop/depth-alignment decisions!).
+    public static func imageDimensions(from data: Data) -> CGSize? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              w > 0, h > 0 else {
+            return nil
+        }
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        // EXIF orientations 5, 6, 7, 8 rotate the pixel buffer by 90°/270°
+        if orientation >= 5 && orientation <= 8 {
+            return CGSize(width: h, height: w)
+        }
+        return CGSize(width: w, height: h)
+    }
+
+    /// Encodes a `CGImage` to TIFF / JPEG / HEIF bytes via `ImageIO`, preserving colour space, metadata,
+    /// and (when provided on HEIC) `AVDepthData` + `AVPortraitEffectsMatte` auxiliary data so Apple Photos
+    /// keeps editable Portrait Depth (`ƒ`) controls!
     public static func encodeImage(
         _ cgImage: CGImage,
         as format: AGCaptureFormat,
         metadata: [String: Any] = [:],
-        quality: Double = 0.95
+        quality: Double = 0.95,
+        depthData: AVDepthData? = nil,
+        portraitEffectsMatte: AVPortraitEffectsMatte? = nil
     ) -> Data? {
         let utType: UTType
         switch format {
@@ -255,6 +315,22 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
             props[kCGImageDestinationLossyCompressionQuality as String] = AGMath.clamp(quality, min: 0.4, max: 1.0)
         }
         CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
+
+        if utType == .heic {
+            if let depthData {
+                var auxType: NSString?
+                if let info = depthData.dictionaryRepresentation(forAuxiliaryDataType: &auxType), let auxType {
+                    CGImageDestinationAddAuxiliaryDataInfo(dest, auxType, info as CFDictionary)
+                }
+            }
+            if let portraitEffectsMatte {
+                var auxType: NSString?
+                if let info = portraitEffectsMatte.dictionaryRepresentation(forAuxiliaryDataType: &auxType), let auxType {
+                    CGImageDestinationAddAuxiliaryDataInfo(dest, auxType, info as CFDictionary)
+                }
+            }
+        }
+
         guard CGImageDestinationFinalize(dest) else { return nil }
         return mutable as Data
     }
@@ -295,8 +371,10 @@ private class AGPhotoCaptureDelegateProxy: NSObject, AVCapturePhotoCaptureDelega
     private var processedData: Data?
     private var rawData: Data?
     private var depthData: AVDepthData?
+    private var portraitEffectsMatte: AVPortraitEffectsMatte?
     private var skinMatte: CIImage?
     private var hairMatte: CIImage?
+    private var portraitMatteCI: CIImage?
     private var metadata: [String: Any] = [:]
     private var movieURL: URL?
     private var didFinish = false
@@ -322,6 +400,10 @@ private class AGPhotoCaptureDelegateProxy: NSObject, AVCapturePhotoCaptureDelega
         }
         metadata = photo.metadata
         depthData = photo.depthData
+        portraitEffectsMatte = photo.portraitEffectsMatte
+        if let pm = photo.portraitEffectsMatte {
+            portraitMatteCI = CIImage(cvPixelBuffer: pm.mattingImage)
+        }
         if let sm = photo.semanticSegmentationMatte(for: .skin) {
             skinMatte = CIImage(cvPixelBuffer: sm.mattingImage)
         }
@@ -351,8 +433,10 @@ private class AGPhotoCaptureDelegateProxy: NSObject, AVCapturePhotoCaptureDelega
             rawDNGData: rawData,
             livePhotoMovieURL: movieURL,
             depthData: depthData,
+            portraitEffectsMatte: portraitEffectsMatte,
             skinMatteCIImage: skinMatte,
             hairMatteCIImage: hairMatte,
+            portraitMatteCIImage: portraitMatteCI,
             metadata: metadata,
             formatUsed: expectedFormat,
             wasFallbackFromRAW: wasFallback,
@@ -396,8 +480,10 @@ private final class AGBracketCaptureDelegateProxy: AGPhotoCaptureDelegateProxy {
             rawDNGData: photo.isRawPhoto ? photo.fileDataRepresentation() : nil,
             livePhotoMovieURL: nil,
             depthData: photo.depthData,
-            skinMatteCIImage: nil,
-            hairMatteCIImage: nil,
+            portraitEffectsMatte: photo.portraitEffectsMatte,
+            skinMatteCIImage: photo.semanticSegmentationMatte(for: .skin).map { CIImage(cvPixelBuffer: $0.mattingImage) },
+            hairMatteCIImage: photo.semanticSegmentationMatte(for: .hair).map { CIImage(cvPixelBuffer: $0.mattingImage) },
+            portraitMatteCIImage: photo.portraitEffectsMatte.map { CIImage(cvPixelBuffer: $0.mattingImage) },
             metadata: photo.metadata,
             formatUsed: expectedFormat,
             wasFallbackFromRAW: false,
