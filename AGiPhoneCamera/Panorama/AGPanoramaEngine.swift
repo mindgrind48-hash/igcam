@@ -19,102 +19,211 @@ public struct AGFocusStackResult: Sendable {
 public final class AGPanoramaEngine: @unchecked Sendable {
     private let renderer: AGMetalRenderer
 
+    // Working-buffer byte limits for source RGBA frames + final RGBA8 output.
+    // Note: row-wise accumulators add ~canvasWidth * 16 bytes (~256 KB max);
+    // Vision registration & Core Graphics decoding add separate transient memory on top.
+    private static let maxCanvasPixels = 24_000_000
+    private static let maxCanvasDimension = 16_384
+    private static let maxSourceBytes = 160 * 1024 * 1024
+    private static let maxOutputBytes = 96 * 1024 * 1024
+    private static let maxCombinedImageBytes = 256 * 1024 * 1024
+    private static let maxFrameEdge: CGFloat = 2400.0
+
     public init(renderer: AGMetalRenderer = AGMetalRenderer()) {
         self.renderer = renderer
     }
 
     /// Stitches horizontally overlapping frames using Vision translation registration,
-    /// exposure gain equalization, and linear alpha feathering across overlap seams.
+    /// overlap luminance exposure-gain equalization, and linear triangular feathering.
+    /// Automatically scales frames & offsets if the projected canvas exceeds 24 MP / 16,384 px
+    /// so valid 11–12 frame panoramas still stitch safely instead of failing.
     public func stitchPanorama(_ frames: [CIImage]) -> AGPanoramaResult? {
         guard frames.count >= 2 else {
             AGLogger.studio.warning("Panorama requires at least 2 overlapping frames.")
             return nil
         }
 
-        // Cap per-frame working resolution to keep total working RAM safely bounded on iPhone.
         let rawExtent = frames[0].extent.integral
         guard rawExtent.width > 0, rawExtent.height > 0 else { return nil }
-        let maxFrameEdge: CGFloat = 2400.0
-        let fScale = min(1.0, maxFrameEdge / max(rawExtent.width, rawExtent.height))
-        let workingFrames: [CIImage] = fScale < 1.0
-            ? frames.map { $0.transformed(by: CGAffineTransform(scaleX: fScale, y: fScale)) }
+        let frameScale = min(1.0, Self.maxFrameEdge / max(rawExtent.width, rawExtent.height))
+        let workingFrames: [CIImage] = frameScale < 1.0
+            ? frames.map { $0.transformed(by: CGAffineTransform(scaleX: frameScale, y: frameScale)) }
             : frames
+
         let baseExtent = workingFrames[0].extent.integral
-        let fh = Int(baseExtent.height)
-        let fw = Int(baseExtent.width)
-        guard fw > 0, fh > 0 else { return nil }
+        let frameHeight = Int(baseExtent.height)
+        let frameWidth = Int(baseExtent.width)
+        guard frameWidth > 0, frameHeight > 0 else { return nil }
+        let (basePixelCount, basePixelOverflow) = frameWidth.multipliedReportingOverflow(by: frameHeight)
+        guard !basePixelOverflow else { return nil }
+        let (baseRGBAByteCount, baseByteOverflow) = basePixelCount.multipliedReportingOverflow(by: 4)
+        guard !baseByteOverflow, baseRGBAByteCount <= Self.maxSourceBytes else {
+            AGLogger.studio.warning("Panorama cancelled: one source frame exceeds the safe buffer budget.")
+            return nil
+        }
 
         var offsets: [CGPoint] = [.zero]
         var renderedFrames: [(bytes: [UInt8], width: Int, height: Int)] = []
-        let maxSourceBudgetBytes: Int64 = 200_000_000
-        var sourceBytesUsed: Int64 = 0
-        guard let firstBuf = renderer.renderToRGBA8(workingFrames[0], extent: baseExtent) else { return nil }
-        renderedFrames.append(firstBuf)
-        sourceBytesUsed += Int64(firstBuf.bytes.count)
+        guard let firstBuffer = renderer.renderToRGBA8(workingFrames[0], extent: baseExtent),
+              Self.isValidRGBAFrame(firstBuffer),
+              firstBuffer.bytes.count <= Self.maxSourceBytes else { return nil }
+        renderedFrames.append(firstBuffer)
+        var sourceByteCount = firstBuffer.bytes.count
 
         var cumulativeX: CGFloat = 0
         var cumulativeY: CGFloat = 0
-        for i in 1..<workingFrames.count {
-            let nextBytes = Int64(fw) * Int64(fh) * 4
-            guard sourceBytesUsed + nextBytes <= maxSourceBudgetBytes else {
-                AGLogger.studio.warning("Panorama source memory budget reached at \(renderedFrames.count) frames.")
+        var prevOffset: CGPoint = .zero
+        var gains: [Float] = [1.0]
+        var prevFrameBuf = firstBuffer
+        var prevFrameIndex = 0
+
+        for index in 1..<workingFrames.count {
+            guard let previousCG = renderer.renderToCGImage(workingFrames[prevFrameIndex], extent: baseExtent),
+                  let currentCG = renderer.renderToCGImage(workingFrames[index], extent: baseExtent),
+                  let currentBuffer = renderer.renderToRGBA8(workingFrames[index], extent: baseExtent),
+                  Self.isValidRGBAFrame(currentBuffer) else {
+                continue
+            }
+
+            let (newSourceByteCount, sourceOverflow) = sourceByteCount.addingReportingOverflow(currentBuffer.bytes.count)
+            guard !sourceOverflow, newSourceByteCount <= Self.maxSourceBytes else {
+                AGLogger.studio.warning("Panorama source budget reached at \(renderedFrames.count) frames; stitching captured subset.")
                 break
             }
-            guard let prevCG = renderer.renderToCGImage(workingFrames[i - 1], extent: baseExtent),
-                  let currCG = renderer.renderToCGImage(workingFrames[i], extent: baseExtent),
-                  let currBuf = renderer.renderToRGBA8(workingFrames[i], extent: baseExtent) else { continue }
-            var dx: CGFloat = CGFloat(fw) * 0.5
+
+            var dx = CGFloat(frameWidth) * 0.5
             var dy: CGFloat = 0
-            let req = VNTranslationalImageRegistrationRequest(targetedCGImage: currCG)
-            let handler = VNImageRequestHandler(cgImage: prevCG, options: [:])
-            if (try? handler.perform([req])) != nil,
-               let obs = req.results?.first as? VNImageTranslationAlignmentObservation {
-                // Invert shift to place current frame relative to previous frame on canvas
-                let shiftX = -obs.alignmentTransform.tx
-                if abs(shiftX) > CGFloat(fw) * 0.05 && abs(shiftX) < CGFloat(fw) * 0.95 {
+            let request = VNTranslationalImageRegistrationRequest(targetedCGImage: currentCG)
+            let handler = VNImageRequestHandler(cgImage: previousCG, options: [:])
+            if (try? handler.perform([request])) != nil,
+               let observation = request.results?.first as? VNImageTranslationAlignmentObservation {
+                let shiftX = -observation.alignmentTransform.tx
+                if abs(shiftX) > CGFloat(frameWidth) * 0.05,
+                   abs(shiftX) < CGFloat(frameWidth) * 0.95 {
                     dx = shiftX
-                    dy = -obs.alignmentTransform.ty
+                    dy = -observation.alignmentTransform.ty
                 }
             }
-            cumulativeX += dx
-            cumulativeY += dy
-            offsets.append(CGPoint(x: cumulativeX, y: cumulativeY))
-            renderedFrames.append(currBuf)
-            sourceBytesUsed += Int64(currBuf.bytes.count)
+
+            let nextOffset = CGPoint(x: cumulativeX + dx, y: cumulativeY + dy)
+            // Compute overlap luminance ratio against previous frame for smooth exposure equalization.
+            let pairGain = Self.estimateOverlapGain(
+                prevFrame: prevFrameBuf,
+                prevOffset: prevOffset,
+                prevGain: gains.last ?? 1.0,
+                currFrame: currentBuffer,
+                currOffset: nextOffset
+            )
+            cumulativeX = nextOffset.x
+            cumulativeY = nextOffset.y
+            prevOffset = nextOffset
+            prevFrameBuf = currentBuffer
+            prevFrameIndex = index
+            offsets.append(nextOffset)
+            gains.append(pairGain)
+            renderedFrames.append(currentBuffer)
+            sourceByteCount = newSourceByteCount
         }
 
-        let stitched = Self.stitchRGBA8Frames(renderedFrames, offsets: offsets)
-        guard stitched.width > 0, stitched.height > 0,
+        guard renderedFrames.count >= 2 else { return nil }
+
+        // If the projected canvas exceeds 24 MP or maxCanvasDimension, uniformly scale all frames & offsets
+        // so valid 11–12 frame panoramas still stitch cleanly inside the safe memory budget!
+        let (finalFrames, finalOffsets) = Self.fitToCanvasBudgetIfNeeded(frames: renderedFrames, offsets: offsets)
+        renderedFrames.removeAll(keepingCapacity: false)
+        prevFrameBuf = ([], 0, 0)
+        let stitched = Self.stitchRGBA8Frames(finalFrames, offsets: finalOffsets, gains: gains)
+        guard stitched.width > 0,
+              stitched.height > 0,
               let provider = CGDataProvider(data: Data(stitched.bytes) as CFData),
-              let cg = CGImage(
-                  width: stitched.width,
-                  height: stitched.height,
-                  bitsPerComponent: 8,
-                  bitsPerPixel: 32,
-                  bytesPerRow: stitched.width * 4,
-                  space: renderer.colourSpace,
-                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                  provider: provider,
-                  decode: nil,
-                  shouldInterpolate: true,
-                  intent: .defaultIntent
+              let cgImage = CGImage(
+                width: stitched.width,
+                height: stitched.height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: stitched.width * 4,
+                space: renderer.colourSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
               ) else {
             return nil
         }
 
         return AGPanoramaResult(
-            image: CIImage(cgImage: cg),
-            frameCount: renderedFrames.count,
+            image: CIImage(cgImage: cgImage),
+            frameCount: finalFrames.count,
             width: stitched.width,
             height: stitched.height
         )
     }
 
-    public static func stitchRGBA8Frames(
-        _ frames: [(bytes: [UInt8], width: Int, height: Int)],
+    /// Estimates a clamped multiplicative exposure gain for `currFrame` from the overlapping region
+    /// shared with `prevFrame` (scaled by `prevGain`) to suppress brightness seams between frames.
+    public static func estimateOverlapGain(
+        prevFrame: (bytes: [UInt8], width: Int, height: Int),
+        prevOffset: CGPoint,
+        prevGain: Float,
+        currFrame: (bytes: [UInt8], width: Int, height: Int),
+        currOffset: CGPoint
+    ) -> Float {
+        guard isValidRGBAFrame(prevFrame),
+              isValidRGBAFrame(currFrame),
+              prevOffset.x.isFinite, prevOffset.y.isFinite,
+              currOffset.x.isFinite, currOffset.y.isFinite else {
+            return (prevGain.isFinite && prevGain > 0) ? prevGain : 1.0
+        }
+        let safePrevGain = (prevGain.isFinite && prevGain > 0) ? prevGain : Float(1.0)
+
+        let pMinX = Int(Double(prevOffset.x).rounded())
+        let pMinY = Int(Double(prevOffset.y).rounded())
+        let cMinX = Int(Double(currOffset.x).rounded())
+        let cMinY = Int(Double(currOffset.y).rounded())
+
+        let x0 = max(pMinX, cMinX)
+        let y0 = max(pMinY, cMinY)
+        let x1 = min(pMinX + prevFrame.width, cMinX + currFrame.width)
+        let y1 = min(pMinY + prevFrame.height, cMinY + currFrame.height)
+        guard x1 >= x0 + 4, y1 >= y0 + 4 else { return safePrevGain }
+
+        let stepX = max(1, (x1 - x0) / 32)
+        let stepY = max(1, (y1 - y0) / 32)
+        var prevSum = 0.0
+        var currSum = 0.0
+        var count = 0
+
+        var y = y0
+        while y < y1 {
+            let py = y - pMinY
+            let cy = y - cMinY
+            var x = x0
+            while x < x1 {
+                let px = x - pMinX
+                let cx = x - cMinX
+                let pOff = (py * prevFrame.width + px) * 4
+                let cOff = (cy * currFrame.width + cx) * 4
+                let pLum = (0.2126 * Double(prevFrame.bytes[pOff]) + 0.7152 * Double(prevFrame.bytes[pOff + 1]) + 0.0722 * Double(prevFrame.bytes[pOff + 2])) * Double(safePrevGain)
+                let cLum = 0.2126 * Double(currFrame.bytes[cOff]) + 0.7152 * Double(currFrame.bytes[cOff + 1]) + 0.0722 * Double(currFrame.bytes[cOff + 2])
+                if pLum > 12.0 && pLum < 240.0 && cLum > 12.0 && cLum < 240.0 {
+                    prevSum += pLum
+                    currSum += cLum
+                    count += 1
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+
+        guard count >= 8, currSum > 1.0 else { return safePrevGain }
+        return Float(AGMath.clamp(prevSum / currSum, min: 0.5, max: 2.0))
+    }
+
+    private static func fitToCanvasBudgetIfNeeded(
+        frames: [(bytes: [UInt8], width: Int, height: Int)],
         offsets: [CGPoint]
-    ) -> (bytes: [UInt8], width: Int, height: Int) {
-        guard !frames.isEmpty, frames.count == offsets.count else { return ([], 0, 0) }
+    ) -> ([(bytes: [UInt8], width: Int, height: Int)], [CGPoint]) {
         var minX = Double.infinity, minY = Double.infinity
         var maxX = -Double.infinity, maxY = -Double.infinity
         for (i, f) in frames.enumerated() {
@@ -123,167 +232,273 @@ public final class AGPanoramaEngine: @unchecked Sendable {
             maxX = max(maxX, Double(offsets[i].x) + Double(f.width))
             maxY = max(maxY, Double(offsets[i].y) + Double(f.height))
         }
-        let canvasW = max(1, Int((maxX - minX).rounded()))
-        let canvasH = max(1, Int((maxY - minY).rounded()))
-        // Strict iPhone working-memory budget: 24 MP output RGBA8 (96 MB max) + streaming horizontal strips!
-        let maxCanvasPixels: Int64 = 24_000_000
-        guard Int64(canvasW) * Int64(canvasH) <= maxCanvasPixels else {
+        let cw = max(1.0, maxX - minX)
+        let ch = max(1.0, maxY - minY)
+        let areaScale = sqrt(Double(maxCanvasPixels) * 0.94 / max(1.0, cw * ch))
+        let dimScale = Double(maxCanvasDimension) * 0.94 / max(cw, ch)
+        let scale = min(1.0, min(areaScale, dimScale))
+        guard scale < 0.999 else { return (frames, offsets) }
+
+        let scaledFrames = frames.map { downscaleRGBA($0, scale: scale) }
+        let scaledOffsets = offsets.map { CGPoint(x: $0.x * CGFloat(scale), y: $0.y * CGFloat(scale)) }
+        return (scaledFrames, scaledOffsets)
+    }
+
+    private static func downscaleRGBA(
+        _ frame: (bytes: [UInt8], width: Int, height: Int),
+        scale: Double
+    ) -> (bytes: [UInt8], width: Int, height: Int) {
+        guard scale.isFinite, scale > 0 else { return ([], 0, 0) }
+        let newW = max(1, Int((Double(frame.width) * scale).rounded()))
+        let newH = max(1, Int((Double(frame.height) * scale).rounded()))
+        let (pixelCount, pixelOverflow) = newW.multipliedReportingOverflow(by: newH)
+        guard !pixelOverflow else { return ([], 0, 0) }
+        let (byteCount, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !byteOverflow else { return ([], 0, 0) }
+        var out = [UInt8](repeating: 255, count: byteCount)
+        for y in 0..<newH {
+            let sy = min(frame.height - 1, Int((Double(y) / scale).rounded(.down)))
+            for x in 0..<newW {
+                let sx = min(frame.width - 1, Int((Double(x) / scale).rounded(.down)))
+                let src = (sy * frame.width + sx) * 4
+                let dst = (y * newW + x) * 4
+                out[dst] = frame.bytes[src]
+                out[dst + 1] = frame.bytes[src + 1]
+                out[dst + 2] = frame.bytes[src + 2]
+                out[dst + 3] = frame.bytes[src + 3]
+            }
+        }
+        return (out, newW, newH)
+    }
+
+    private static func isValidRGBAFrame(_ frame: (bytes: [UInt8], width: Int, height: Int)) -> Bool {
+        guard frame.width > 0, frame.height > 0 else { return false }
+        let (pixelCount, pixelOverflow) = frame.width.multipliedReportingOverflow(by: frame.height)
+        guard !pixelOverflow else { return false }
+        let (byteCount, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        return !byteOverflow && frame.bytes.count >= byteCount
+    }
+
+    /// Memory-bounded row-by-row feathered panorama compositor with optional per-frame exposure gains.
+    /// Keeps only the final RGBA8 image canvas-sized; the four Float accumulators are one row wide.
+    /// Both source frames and the output canvas enforce strict overflow-checked byte limits.
+    public static func stitchRGBA8Frames(
+        _ frames: [(bytes: [UInt8], width: Int, height: Int)],
+        offsets: [CGPoint],
+        gains: [Float]? = nil
+    ) -> (bytes: [UInt8], width: Int, height: Int) {
+        guard frames.count >= 2, frames.count == offsets.count else { return ([], 0, 0) }
+
+        var sourceByteCount = 0
+        for frame in frames {
+            guard isValidRGBAFrame(frame) else { return ([], 0, 0) }
+            let (nextTotal, overflow) = sourceByteCount.addingReportingOverflow(frame.bytes.count)
+            guard !overflow, nextTotal <= maxSourceBytes else { return ([], 0, 0) }
+            sourceByteCount = nextTotal
+        }
+
+        var minX = Double.infinity
+        var minY = Double.infinity
+        var maxX = -Double.infinity
+        var maxY = -Double.infinity
+
+        for (index, frame) in frames.enumerated() {
+            let x = Double(offsets[index].x)
+            let y = Double(offsets[index].y)
+            guard x.isFinite, y.isFinite else { return ([], 0, 0) }
+            minX = min(minX, x)
+            minY = min(minY, y)
+            maxX = max(maxX, x + Double(frame.width))
+            maxY = max(maxY, y + Double(frame.height))
+        }
+
+        let widthValue = (maxX - minX).rounded()
+        let heightValue = (maxY - minY).rounded()
+        guard widthValue.isFinite,
+              heightValue.isFinite,
+              widthValue >= 1,
+              heightValue >= 1,
+              widthValue <= Double(maxCanvasDimension),
+              heightValue <= Double(maxCanvasDimension) else {
             return ([], 0, 0)
         }
 
-        // Precompute shifted integer origins once
-        let frameOrigins: [(ox: Int, oy: Int, halfW: Float)] = frames.enumerated().map { idx, f in
-            (
-                ox: Int((Double(offsets[idx].x) - minX).rounded()),
-                oy: Int((Double(offsets[idx].y) - minY).rounded()),
-                halfW: max(Float(1.0), Float(f.width) * 0.5)
-            )
+        let canvasWidth = Int(widthValue)
+        let canvasHeight = Int(heightValue)
+        let (canvasPixels, pixelOverflow) = canvasWidth.multipliedReportingOverflow(by: canvasHeight)
+        guard !pixelOverflow, canvasPixels <= maxCanvasPixels else { return ([], 0, 0) }
+        let (outputByteCount, outputOverflow) = canvasPixels.multipliedReportingOverflow(by: 4)
+        guard !outputOverflow, outputByteCount <= maxOutputBytes else { return ([], 0, 0) }
+        let (combinedBytes, combinedOverflow) = sourceByteCount.addingReportingOverflow(outputByteCount)
+        guard !combinedOverflow, combinedBytes <= maxCombinedImageBytes else { return ([], 0, 0) }
+
+        var originX: [Int] = []
+        var originY: [Int] = []
+        originX.reserveCapacity(frames.count)
+        originY.reserveCapacity(frames.count)
+        for offset in offsets {
+            let ox = (Double(offset.x) - minX).rounded()
+            let oy = (Double(offset.y) - minY).rounded()
+            guard ox.isFinite, oy.isFinite,
+                  ox >= 0, oy >= 0,
+                  ox <= Double(maxCanvasDimension),
+                  oy <= Double(maxCanvasDimension) else {
+                return ([], 0, 0)
+            }
+            originX.append(Int(ox))
+            originY.append(Int(oy))
         }
 
-        // Stream horizontal strips of 256 rows so peak accumulation RAM is O(canvasW * 256 * 16 B)
-        // instead of 4 full-canvas Float arrays (up to ~40x less peak memory!).
-        let stripHeight = min(256, canvasH)
-        var accumR = [Float](repeating: 0, count: canvasW * stripHeight)
-        var accumG = [Float](repeating: 0, count: canvasW * stripHeight)
-        var accumB = [Float](repeating: 0, count: canvasW * stripHeight)
-        var accumW = [Float](repeating: 0, count: canvasW * stripHeight)
-        var out = [UInt8](repeating: 255, count: canvasW * canvasH * 4)
+        var output = [UInt8](repeating: 255, count: outputByteCount)
+        var accumR = [Float](repeating: 0, count: canvasWidth)
+        var accumG = [Float](repeating: 0, count: canvasWidth)
+        var accumB = [Float](repeating: 0, count: canvasWidth)
+        var accumW = [Float](repeating: 0, count: canvasWidth)
 
-        var stripStartY = 0
-        while stripStartY < canvasH {
-            let stripEndY = min(canvasH, stripStartY + stripHeight)
-            let rows = stripEndY - stripStartY
-            let activeCount = canvasW * rows
-            for k in 0..<activeCount {
-                accumR[k] = 0
-                accumG[k] = 0
-                accumB[k] = 0
-                accumW[k] = 0
+        for canvasY in 0..<canvasHeight {
+            for x in 0..<canvasWidth {
+                accumR[x] = 0
+                accumG[x] = 0
+                accumB[x] = 0
+                accumW[x] = 0
             }
 
-            for (i, f) in frames.enumerated() {
-                let fo = frameOrigins[i]
-                let overlapStart = max(stripStartY, fo.oy)
-                let overlapEnd = min(stripEndY, fo.oy + f.height)
-                guard overlapStart < overlapEnd else { continue }
-                for cy in overlapStart..<overlapEnd {
-                    let sy = cy - fo.oy
-                    let localY = cy - stripStartY
-                    let dstRow = localY * canvasW
-                    let srcRow = sy * f.width
-                    for x in 0..<f.width {
-                        let cx = fo.ox + x
-                        guard cx >= 0 && cx < canvasW else { continue }
-                        let distFromCenter = abs(Float(x) - fo.halfW) / fo.halfW
-                        let w = max(Float(0.02), Float(1.0) - distFromCenter)
-                        let srcOff = (srcRow + x) * 4
-                        let dstIdx = dstRow + cx
-                        accumR[dstIdx] += Float(f.bytes[srcOff]) * w
-                        accumG[dstIdx] += Float(f.bytes[srcOff + 1]) * w
-                        accumB[dstIdx] += Float(f.bytes[srcOff + 2]) * w
-                        accumW[dstIdx] += w
-                    }
+            for frameIndex in frames.indices {
+                let frame = frames[frameIndex]
+                let sourceY = canvasY - originY[frameIndex]
+                guard sourceY >= 0, sourceY < frame.height else { continue }
+
+                let gain: Float
+                if let gains, frameIndex < gains.count, gains[frameIndex].isFinite, gains[frameIndex] > 0 {
+                    gain = gains[frameIndex]
+                } else {
+                    gain = 1.0
+                }
+                let xOrigin = originX[frameIndex]
+                let halfWidth = max(Float(1.0), Float(frame.width) * 0.5)
+                let sourceRowOffset = sourceY * frame.width * 4
+
+                for sourceX in 0..<frame.width {
+                    let canvasX = xOrigin + sourceX
+                    guard canvasX >= 0, canvasX < canvasWidth else { continue }
+
+                    let distance = abs(Float(sourceX) - halfWidth) / halfWidth
+                    let weight = max(Float(0.02), Float(1.0) - distance)
+                    let sourceOffset = sourceRowOffset + sourceX * 4
+
+                    accumR[canvasX] += Float(frame.bytes[sourceOffset]) * gain * weight
+                    accumG[canvasX] += Float(frame.bytes[sourceOffset + 1]) * gain * weight
+                    accumB[canvasX] += Float(frame.bytes[sourceOffset + 2]) * gain * weight
+                    accumW[canvasX] += weight
                 }
             }
 
-            for localY in 0..<rows {
-                let cy = stripStartY + localY
-                let rowBase = localY * canvasW
-                let outRowBase = cy * canvasW
-                for x in 0..<canvasW {
-                    let p = rowBase + x
-                    let w = accumW[p]
-                    let off = (outRowBase + x) * 4
-                    if w > 0.001 {
-                        out[off]     = UInt8(AGMath.clamp(Double((accumR[p] / w).rounded()), min: 0, max: 255))
-                        out[off + 1] = UInt8(AGMath.clamp(Double((accumG[p] / w).rounded()), min: 0, max: 255))
-                        out[off + 2] = UInt8(AGMath.clamp(Double((accumB[p] / w).rounded()), min: 0, max: 255))
-                    } else {
-                        out[off] = 0; out[off + 1] = 0; out[off + 2] = 0
-                    }
+            let outputRowOffset = canvasY * canvasWidth * 4
+            for canvasX in 0..<canvasWidth {
+                let weight = accumW[canvasX]
+                let outputOffset = outputRowOffset + canvasX * 4
+                if weight > 0.001 {
+                    output[outputOffset] = UInt8(AGMath.clamp(Double((accumR[canvasX] / weight).rounded()), min: 0, max: 255))
+                    output[outputOffset + 1] = UInt8(AGMath.clamp(Double((accumG[canvasX] / weight).rounded()), min: 0, max: 255))
+                    output[outputOffset + 2] = UInt8(AGMath.clamp(Double((accumB[canvasX] / weight).rounded()), min: 0, max: 255))
+                } else {
+                    output[outputOffset] = 0
+                    output[outputOffset + 1] = 0
+                    output[outputOffset + 2] = 0
                 }
             }
-            stripStartY = stripEndY
         }
-        return (out, canvasW, canvasH)
+
+        return (output, canvasWidth, canvasHeight)
     }
 
     // MARK: Focus Stacking (Laplacian Sharpness Map Fusion)
 
-    /// Aligns focus-bracketed frames and picks/blends the sharpest pixels at each coordinate
-    /// using a discrete Laplacian focus-measure kernel for edge-to-edge macro sharpness.
     public func focusStack(_ frames: [CIImage]) -> AGFocusStackResult? {
         guard frames.count >= 2 else {
             AGLogger.studio.warning("Focus stacking requires at least 2 bracketed frames.")
             return nil
         }
         let bounds = frames[0].extent.integral
-        let w = Int(bounds.width)
-        let h = Int(bounds.height)
+        let width = Int(bounds.width)
+        let height = Int(bounds.height)
+        guard width > 0, height > 0 else { return nil }
+
         var buffers: [[UInt8]] = []
         for frame in frames {
-            if let b = renderer.renderToRGBA8(frame, extent: bounds) {
-                buffers.append(b.bytes)
+            if let buffer = renderer.renderToRGBA8(frame, extent: bounds) {
+                buffers.append(buffer.bytes)
             }
         }
         guard buffers.count >= 2 else { return nil }
-        let fused = Self.focusStackRGBA8(buffers, width: w, height: h)
-        guard let provider = CGDataProvider(data: Data(fused) as CFData),
-              let cg = CGImage(
-                  width: w,
-                  height: h,
-                  bitsPerComponent: 8,
-                  bitsPerPixel: 32,
-                  bytesPerRow: w * 4,
-                  space: renderer.colourSpace,
-                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                  provider: provider,
-                  decode: nil,
-                  shouldInterpolate: true,
-                  intent: .defaultIntent
+        let fused = Self.focusStackRGBA8(buffers, width: width, height: height)
+        let (pixelCount, pixelOverflow) = width.multipliedReportingOverflow(by: height)
+        guard !pixelOverflow else { return nil }
+        let (requiredBytes, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !byteOverflow, fused.count >= requiredBytes,
+              let provider = CGDataProvider(data: Data(fused) as CFData),
+              let cgImage = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: renderer.colourSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
               ) else {
             return nil
         }
-        return AGFocusStackResult(image: CIImage(cgImage: cg), sourceFrameCount: buffers.count)
+        return AGFocusStackResult(image: CIImage(cgImage: cgImage), sourceFrameCount: buffers.count)
     }
 
     public static func focusStackRGBA8(_ frames: [[UInt8]], width: Int, height: Int) -> [UInt8] {
-        guard let first = frames.first else { return [] }
-        if frames.count == 1 { return first }
-        let count = width * height
-        var out = first
+        guard width > 0, height > 0,
+              let first = frames.first,
+              frames.count >= 1 else { return [] }
+        let (pixelCount, pixelOverflow) = width.multipliedReportingOverflow(by: height)
+        guard !pixelOverflow else { return [] }
+        let (byteCount, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !byteOverflow, first.count >= byteCount,
+              frames.allSatisfy({ $0.count >= byteCount }) else { return [] }
+        if frames.count == 1 { return Array(first.prefix(byteCount)) }
 
-        func luma(_ buf: [UInt8], _ x: Int, _ y: Int) -> Double {
-            let cx = AGMath.clamp(x, min: 0, max: width - 1)
-            let cy = AGMath.clamp(y, min: 0, max: height - 1)
-            let off = (cy * width + cx) * 4
-            return 0.2126 * Double(buf[off]) + 0.7152 * Double(buf[off + 1]) + 0.0722 * Double(buf[off + 2])
+        var output = Array(first.prefix(byteCount))
+
+        func luma(_ buffer: [UInt8], _ x: Int, _ y: Int) -> Double {
+            let clampedX = AGMath.clamp(x, min: 0, max: width - 1)
+            let clampedY = AGMath.clamp(y, min: 0, max: height - 1)
+            let offset = (clampedY * width + clampedX) * 4
+            return 0.2126 * Double(buffer[offset]) + 0.7152 * Double(buffer[offset + 1]) + 0.0722 * Double(buffer[offset + 2])
         }
 
         for y in 0..<height {
             for x in 0..<width {
-                var bestSharp = -1.0
-                var bestFrame = 0
-                for f in 0..<frames.count {
-                    let b = frames[f]
-                    let lap = abs(
-                        -4.0 * luma(b, x, y) +
-                        luma(b, x - 1, y) + luma(b, x + 1, y) +
-                        luma(b, x, y - 1) + luma(b, x, y + 1)
+                var bestSharpness = -1.0
+                var bestFrameIndex = 0
+                for frameIndex in frames.indices {
+                    let buffer = frames[frameIndex]
+                    let laplacian = abs(
+                        -4.0 * luma(buffer, x, y) +
+                        luma(buffer, x - 1, y) + luma(buffer, x + 1, y) +
+                        luma(buffer, x, y - 1) + luma(buffer, x, y + 1)
                     )
-                    if lap > bestSharp {
-                        bestSharp = lap
-                        bestFrame = f
+                    if laplacian > bestSharpness {
+                        bestSharpness = laplacian
+                        bestFrameIndex = frameIndex
                     }
                 }
-                let off = (y * width + x) * 4
-                let chosen = frames[bestFrame]
-                out[off] = chosen[off]
-                out[off + 1] = chosen[off + 1]
-                out[off + 2] = chosen[off + 2]
-                out[off + 3] = 255
+                let offset = (y * width + x) * 4
+                let chosen = frames[bestFrameIndex]
+                output[offset] = chosen[offset]
+                output[offset + 1] = chosen[offset + 1]
+                output[offset + 2] = chosen[offset + 2]
+                output[offset + 3] = 255
             }
         }
-        return out
+        return output
     }
 }

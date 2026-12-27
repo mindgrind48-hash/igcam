@@ -2,6 +2,7 @@ import XCTest
 import AVFoundation
 import CoreImage
 import CoreMedia
+import CoreVideo
 import ImageIO
 @testable import igcam
 
@@ -880,25 +881,76 @@ final class IGCamTests: XCTestCase {
 
     @MainActor
     func testVaultSaveFailureReturnsNilAndDoesNotInsertBrokenItem() async throws {
-        // Point vaultDirectory at a regular file so writing inside it fails deterministically
-        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("igcam_blocker_\(UUID().uuidString)")
-        try Data("block".utf8).write(to: fileURL)
-        defer { try? FileManager.default.removeItem(at: fileURL) }
+        // Point vaultDirectory under a regular file so writing inside it fails deterministically
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("IGCamVaultFailure-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let blockingFile = tempRoot.appendingPathComponent("not-a-directory")
+        try Data("blocker".utf8).write(to: blockingFile)
 
-        let lib = AGPhotoLibraryEngine(directory: fileURL)
-        let saved = await lib.saveCapture(
-            renderedData: Data([1, 2, 3]),
-            originalData: Data([1, 2, 3]),
-            rawData: nil,
-            format: .jpeg,
-            livePhotoMovieURL: nil,
-            lensLabel: "1×",
-            metadata: nil,
-            recipe: .stockDefault,
-            saveToSystemPhotos: false
-        )
-        XCTAssertNil(saved)
+        let lib = AGPhotoLibraryEngine(directory: blockingFile.appendingPathComponent("vault", isDirectory: true))
+        do {
+            _ = try await lib.saveCapture(
+                renderedData: Data([1, 2, 3]),
+                originalData: Data([1, 2, 3]),
+                rawData: nil,
+                format: .jpeg,
+                livePhotoMovieURL: nil,
+                lensLabel: "1×",
+                metadata: nil,
+                recipe: .stockDefault,
+                saveToSystemPhotos: false
+            )
+            XCTFail("Expected vault save under a regular file to throw")
+        } catch {
+            XCTAssertFalse(error.localizedDescription.isEmpty)
+        }
         XCTAssertTrue(lib.items.isEmpty)
         XCTAssertNotNil(lib.lastSaveError)
+    }
+
+    func testPanoramaRowCompositorBoundsAndExposureGainEqualization() {
+        let a = (bytes: Array(repeating: UInt8(100), count: 16 * 16 * 4), width: 16, height: 16)
+        let b = (bytes: Array(repeating: UInt8(50), count: 16 * 16 * 4), width: 16, height: 16)
+        let gain = AGPanoramaEngine.estimateOverlapGain(
+            prevFrame: a, prevOffset: .zero, prevGain: 1.0,
+            currFrame: b, currOffset: CGPoint(x: 8, y: 0)
+        )
+        XCTAssertEqual(gain, 2.0, accuracy: 0.05)
+
+        let stitched = AGPanoramaEngine.stitchRGBA8Frames([a, b], offsets: [.zero, CGPoint(x: 8, y: 0)], gains: [1.0, gain])
+        XCTAssertEqual(stitched.width, 24)
+        XCTAssertEqual(stitched.height, 16)
+        XCTAssertEqual(stitched.bytes.count, 24 * 16 * 4)
+        // Right non-overlap side of frame b should be equalized near 100!
+        XCTAssertEqual(Int(stitched.bytes[(8 * 24 + 20) * 4]), 100, accuracy: 2)
+
+        // Oversized canvas dimension must be rejected cleanly before allocation
+        let rejected = AGPanoramaEngine.stitchRGBA8Frames([a, b], offsets: [.zero, CGPoint(x: 20_000, y: 0)])
+        XCTAssertEqual(rejected.width, 0)
+        XCTAssertEqual(rejected.height, 0)
+        XCTAssertTrue(rejected.bytes.isEmpty)
+    }
+
+    func testYCbCrMatrixSelectionHonorsPixelBufferAttachment() throws {
+        var pb: CVPixelBuffer?
+        let status = CVPixelBufferCreate(kCFAllocatorDefault, 4, 4, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, nil, &pb)
+        guard status == kCVReturnSuccess, let buffer = pb else {
+            throw XCTSkip("10-bit bi-planar allocation unsupported in this runtime.")
+        }
+        CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+        XCTAssertEqual(AGYCbCrMatrix.resolve(from: buffer, fallback: .bt2020), .bt709)
+
+        CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+        XCTAssertEqual(AGYCbCrMatrix.resolve(from: buffer, fallback: .bt601), .bt2020)
+
+        CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, .shouldPropagate)
+        XCTAssertEqual(AGYCbCrMatrix.resolve(from: buffer, fallback: .bt2020), .bt601)
+
+        // Verify matrix coefficients yield distinct chroma output for BT.2020 vs BT.709
+        let r709 = AGMonitoringAnalyzer.rgbFromYCbCr(luminance: 0.5, cb: -0.1, cr: 0.25, matrix: .bt709)
+        let r2020 = AGMonitoringAnalyzer.rgbFromYCbCr(luminance: 0.5, cb: -0.1, cr: 0.25, matrix: .bt2020)
+        XCTAssertNotEqual(r709.red, r2020.red)
     }
 }

@@ -782,7 +782,7 @@ public final class AppState: ObservableObject {
                     }
                 }
                 let metaSummary = AGRAWEngine.inspectMetadata(data: nativeHEIC)
-                let saved = await library.saveCapture(
+                let saved = try await library.saveCapture(
                     renderedData: saveData,
                     originalData: nativeHEIC,
                     rawData: nil,
@@ -793,13 +793,9 @@ public final class AppState: ObservableObject {
                     recipe: config,
                     groupLabel: grpLabel
                 )
-                guard saved != nil else {
-                    AGHaptics.error()
-                    showToast("Save failed: \(library.lastSaveError ?? "Storage write error")")
-                    return
-                }
                 let label = wantsPortrait ? "Saved Portrait HEIF (Depth intact)" : "Saved Native HEIF"
-                showToast("\(label)\(s3Note)")
+                let vaultSuffix = (saved.photoKitLocalIdentifier == nil) ? " (Vault only)" : ""
+                showToast("\(label)\(s3Note)\(vaultSuffix)")
                 AGHaptics.success()
                 return
             }
@@ -914,7 +910,7 @@ public final class AppState: ObservableObject {
             }
 
             let metaSummary = AGRAWEngine.inspectMetadata(data: originalData)
-            let saved = await library.saveCapture(
+            let saved = try await library.saveCapture(
                 renderedData: finalData,
                 originalData: originalData,
                 rawData: captured.rawDNGData,
@@ -925,13 +921,9 @@ public final class AppState: ObservableObject {
                 recipe: config,
                 groupLabel: groupLbl
             )
-            guard saved != nil else {
-                AGHaptics.error()
-                showToast("Save failed: \(library.lastSaveError ?? "Storage write error")")
-                return
-            }
             let badge = captured.rawDNGData != nil ? "DNG + \(outputFormat.rawValue)" : outputFormat.rawValue
-            showToast("Saved \(badge)\(hdrCountLabel)\(s3Toast)")
+            let vaultSuffix = (saved.photoKitLocalIdentifier == nil) ? " (Vault only)" : ""
+            showToast("Saved \(badge)\(hdrCountLabel)\(s3Toast)\(vaultSuffix)")
             AGHaptics.success()
         } catch {
             AGHaptics.error()
@@ -979,7 +971,7 @@ public final class AppState: ObservableObject {
                     self.showToast("Focus stacking failed.")
                     return
                 }
-                let saved = await self.library.saveCapture(
+                let saved = try await self.library.saveCapture(
                     renderedData: encoded.data,
                     originalData: encoded.data,
                     rawData: nil,
@@ -990,12 +982,8 @@ public final class AppState: ObservableObject {
                     recipe: recipe,
                     groupLabel: "Focus Stack (\(encoded.count))"
                 )
-                guard saved != nil else {
-                    AGHaptics.error()
-                    self.showToast("Save failed: \(self.library.lastSaveError ?? "Storage write error")")
-                    return
-                }
-                self.showToast("Focus stack saved (\(encoded.count) frames)")
+                let vaultSuffix = (saved.photoKitLocalIdentifier == nil) ? " · Vault only" : ""
+                self.showToast("Focus stack saved (\(encoded.count) frames)\(vaultSuffix)")
                 AGHaptics.success()
             } catch is CancellationError {
                 self.showToast("Focus stack cancelled · AF restored")
@@ -1070,24 +1058,25 @@ public final class AppState: ObservableObject {
                 showToast("Long exposure stacking failed.")
                 return
             }
-            let saved = await library.saveCapture(
-                renderedData: data,
-                originalData: data,
-                rawData: nil,
-                format: .heif,
-                livePhotoMovieURL: nil,
-                lensLabel: lensName,
-                metadata: nil,
-                recipe: recipe,
-                groupLabel: "Stacked \(mode.rawValue) (\(frames.count)f)"
-            )
-            guard saved != nil else {
+            do {
+                let saved = try await library.saveCapture(
+                    renderedData: data,
+                    originalData: data,
+                    rawData: nil,
+                    format: .heif,
+                    livePhotoMovieURL: nil,
+                    lensLabel: lensName,
+                    metadata: nil,
+                    recipe: recipe,
+                    groupLabel: "Stacked \(mode.rawValue) (\(frames.count)f)"
+                )
+                let vaultSuffix = (saved.photoKitLocalIdentifier == nil) ? " (Vault only)" : ""
+                showToast("Saved \(mode.rawValue) · \(frames.count) stacked frames\(vaultSuffix)")
+                AGHaptics.success()
+            } catch {
+                showToast("Long exposure save failed: \(error.localizedDescription)")
                 AGHaptics.error()
-                showToast("Save failed: \(library.lastSaveError ?? "Storage write error")")
-                return
             }
-            showToast("Saved \(mode.rawValue) · \(frames.count) stacked frames")
-            AGHaptics.success()
         }
     }
 
@@ -1150,24 +1139,25 @@ public final class AppState: ObservableObject {
                 showToast("Astro stack failed.")
                 return
             }
-            let saved = await library.saveCapture(
-                renderedData: data,
-                originalData: data,
-                rawData: nil,
-                format: .heif,
-                livePhotoMovieURL: nil,
-                lensLabel: lensName,
-                metadata: nil,
-                recipe: recipe,
-                groupLabel: "Astro (\(frames.count)f)"
-            )
-            guard saved != nil else {
+            do {
+                let saved = try await library.saveCapture(
+                    renderedData: data,
+                    originalData: data,
+                    rawData: nil,
+                    format: .heif,
+                    livePhotoMovieURL: nil,
+                    lensLabel: lensName,
+                    metadata: nil,
+                    recipe: recipe,
+                    groupLabel: "Astro (\(frames.count)f)"
+                )
+                let vaultSuffix = (saved.photoKitLocalIdentifier == nil) ? " (Vault only)" : ""
+                showToast("Saved Astro stack · \(frames.count) frames\(vaultSuffix)")
+                AGHaptics.success()
+            } catch {
+                showToast("Astro save failed: \(error.localizedDescription)")
                 AGHaptics.error()
-                showToast("Save failed: \(library.lastSaveError ?? "Storage write error")")
-                return
             }
-            showToast("Saved Astro stack · \(frames.count) frames")
-            AGHaptics.success()
         }
     }
 
@@ -1192,7 +1182,7 @@ public final class AppState: ObservableObject {
                 return "Could not read original photo."
             }
 
-            let saved = await library.saveCapture(
+            let saved = try await library.saveCapture(
                 renderedData: result.data,
                 originalData: result.data,
                 rawData: nil,
@@ -1203,12 +1193,13 @@ public final class AppState: ObservableObject {
                 recipe: item.recipe,
                 groupLabel: "Styles 3 Unlocked (\(result.modeLabel))"
             )
-            guard saved != nil else {
-                AGHaptics.error()
-                return "Save failed: \(library.lastSaveError ?? "Storage write error")"
+            if saved.photoKitLocalIdentifier != nil {
+                AGHaptics.success()
+                return "Saved Styles 3 HEIC to Photos (\(result.textureSummary))"
+            } else {
+                AGHaptics.warning()
+                return "Saved Styles 3 HEIC to igcam vault; Photos export failed (check permission)."
             }
-            AGHaptics.success()
-            return "Saved Styles 3 HEIC to Photos (\(result.textureSummary))"
         } catch {
             AGHaptics.error()
             return "Styles 3 patch error: \(error.localizedDescription)"
@@ -1271,27 +1262,28 @@ public final class AppState: ObservableObject {
                 }
                 return
             }
-            let saved = await self.library.saveCapture(
-                renderedData: stitched.data,
-                originalData: stitched.data,
-                rawData: nil,
-                format: .heif,
-                livePhotoMovieURL: nil,
-                lensLabel: lensName,
-                metadata: nil,
-                recipe: recipe,
-                groupLabel: "Pano \(stitched.w)×\(stitched.h)"
-            )
-            guard saved != nil else {
+            do {
+                let saved = try await self.library.saveCapture(
+                    renderedData: stitched.data,
+                    originalData: stitched.data,
+                    rawData: nil,
+                    format: .heif,
+                    livePhotoMovieURL: nil,
+                    lensLabel: lensName,
+                    metadata: nil,
+                    recipe: recipe,
+                    groupLabel: "Pano \(stitched.w)×\(stitched.h)"
+                )
+                if !preserveExistingToast {
+                    let vaultSuffix = (saved.photoKitLocalIdentifier == nil) ? " · Vault only" : ""
+                    self.showToast("Panorama saved (\(stitched.w)×\(stitched.h))\(vaultSuffix)")
+                    AGHaptics.success()
+                }
+            } catch {
                 if !preserveExistingToast {
                     AGHaptics.error()
-                    self.showToast("Save failed: \(self.library.lastSaveError ?? "Storage write error")")
+                    self.showToast("Panorama save failed: \(error.localizedDescription)")
                 }
-                return
-            }
-            if !preserveExistingToast {
-                self.showToast("Panorama saved (\(stitched.w)×\(stitched.h))")
-                AGHaptics.success()
             }
         }
     }

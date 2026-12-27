@@ -409,22 +409,27 @@ public struct AGEditorView: View {
                 if ok { AGHaptics.success() } else { AGHaptics.error() }
             case .heif, .jpeg, .tiff:
                 let capFormat: AGCaptureFormat = (format == .jpeg) ? .jpeg : ((format == .tiff) ? .tiff : .heif)
-                let saved = await appState.library.saveCapture(
-                    renderedData: data,
-                    originalData: data,
-                    rawData: nil,
-                    format: capFormat,
-                    livePhotoMovieURL: nil,
-                    lensLabel: lensLabel,
-                    metadata: nil,
-                    recipe: currentRecipe,
-                    groupLabel: "Export \(format.rawValue)"
-                )
-                if saved != nil {
-                    statusMessage = "Exported \(format.rawValue) to Photos."
-                    AGHaptics.success()
-                } else {
-                    statusMessage = "Export failed: \(appState.library.lastSaveError ?? "Storage write error")."
+                do {
+                    let saved = try await appState.library.saveCapture(
+                        renderedData: data,
+                        originalData: data,
+                        rawData: nil,
+                        format: capFormat,
+                        livePhotoMovieURL: nil,
+                        lensLabel: lensLabel,
+                        metadata: nil,
+                        recipe: currentRecipe,
+                        groupLabel: "Export \(format.rawValue)"
+                    )
+                    if saved.photoKitLocalIdentifier != nil {
+                        statusMessage = "Exported \(format.rawValue) to Photos."
+                        AGHaptics.success()
+                    } else {
+                        statusMessage = "Saved \(format.rawValue) to igcam vault; Photos export failed (check Photos permission)."
+                        AGHaptics.warning()
+                    }
+                } catch {
+                    statusMessage = "Export failed: \(error.localizedDescription)"
                     AGHaptics.error()
                 }
             }
