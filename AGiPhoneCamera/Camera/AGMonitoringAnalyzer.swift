@@ -369,7 +369,7 @@ public final class AGMonitoringAnalyzer: @unchecked Sendable {
             blue: b.map { $0 / maxValue },
             highlightClipPercent: Double(hiClip) * 100.0 / Double(total),
             shadowClipPercent: Double(shClip) * 100.0 / Double(total),
-            meanLuminance: sumLuminance / Double(total)
+            meanLuminance: sumLuma / Double(total)
         )
     }
 }
