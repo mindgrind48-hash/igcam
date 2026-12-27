@@ -73,52 +73,55 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     // Thread-safe lock-protected callback registry (zero `nonisolated(unsafe)` callbacks; invoked outside lock!)
     public let callbacks = IGCameraCallbackRegistry()
 
-    private struct FrameGateState {
-        var histogramEnabled = false
-        var liveFrameProcessingEnabled = false
-        var videoFrameDeliveryEnabled = false
-        var frameCounter = 0
-        var fpsWindowStart: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    /// Dedicated Sendable lock-protected state box so `nonisolated` delegates read/update
+    /// gate flags and FPS counters safely without touching `@MainActor`-isolated stored properties!
+    private final class FrameGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var histogramEnabled = false
+        private var liveFrameProcessingEnabled = false
+        private var videoFrameDeliveryEnabled = false
+        private var frameCounter = 0
+        private var fpsWindowStart: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+
+        func getHistogram() -> Bool { lock.lock(); defer { lock.unlock() }; return histogramEnabled }
+        func setHistogram(_ v: Bool) { lock.lock(); histogramEnabled = v; lock.unlock() }
+        func getLive() -> Bool { lock.lock(); defer { lock.unlock() }; return liveFrameProcessingEnabled }
+        func setLive(_ v: Bool) { lock.lock(); liveFrameProcessingEnabled = v; lock.unlock() }
+        func getVideo() -> Bool { lock.lock(); defer { lock.unlock() }; return videoFrameDeliveryEnabled }
+        func setVideo(_ v: Bool) { lock.lock(); videoFrameDeliveryEnabled = v; lock.unlock() }
+
+        func snapshot() -> (deliverRaw: Bool, processLive: Bool, runHist: Bool) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (videoFrameDeliveryEnabled, liveFrameProcessingEnabled, histogramEnabled)
+        }
+
+        func tickHistogramFPS(now: CFAbsoluteTime) -> Double? {
+            lock.lock()
+            defer { lock.unlock() }
+            frameCounter += 1
+            let elapsed = now - fpsWindowStart
+            guard elapsed >= 0.5 else { return nil }
+            let fps = Double(frameCounter) / elapsed
+            frameCounter = 0
+            fpsWindowStart = now
+            return fps
+        }
     }
-    private let frameGateLock = NSLock()
-    private var frameGateState = FrameGateState()
+    private let frameGate = FrameGate()
 
     /// Lock-synchronized gate flags read by `videoDataQueue` and updated by `MainActor` (zero data races!).
     nonisolated public var isHistogramEnabled: Bool {
-        get {
-            frameGateLock.lock()
-            defer { frameGateLock.unlock() }
-            return frameGateState.histogramEnabled
-        }
-        set {
-            frameGateLock.lock()
-            frameGateState.histogramEnabled = newValue
-            frameGateLock.unlock()
-        }
+        get { frameGate.getHistogram() }
+        set { frameGate.setHistogram(newValue) }
     }
     nonisolated public var isLiveFrameProcessingEnabled: Bool {
-        get {
-            frameGateLock.lock()
-            defer { frameGateLock.unlock() }
-            return frameGateState.liveFrameProcessingEnabled
-        }
-        set {
-            frameGateLock.lock()
-            frameGateState.liveFrameProcessingEnabled = newValue
-            frameGateLock.unlock()
-        }
+        get { frameGate.getLive() }
+        set { frameGate.setLive(newValue) }
     }
     nonisolated public var isVideoFrameDeliveryEnabled: Bool {
-        get {
-            frameGateLock.lock()
-            defer { frameGateLock.unlock() }
-            return frameGateState.videoFrameDeliveryEnabled
-        }
-        set {
-            frameGateLock.lock()
-            frameGateState.videoFrameDeliveryEnabled = newValue
-            frameGateLock.unlock()
-        }
+        get { frameGate.getVideo() }
+        set { frameGate.setVideo(newValue) }
     }
     /// Hardware preview layer (bound directly to `RotationCoordinator` for 0%-GPU-heat stock preview!).
     public weak var attachedPreviewLayer: AVCaptureVideoPreviewLayer? {
@@ -1285,37 +1288,20 @@ extension AGCameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptur
             return
         }
         // Zero-overhead gate: read lock-synchronized flags once per sample buffer
-        frameGateLock.lock()
-        let deliverRaw = frameGateState.videoFrameDeliveryEnabled
-        let processLive = frameGateState.liveFrameProcessingEnabled
-        let runHist = frameGateState.histogramEnabled
-        frameGateLock.unlock()
-
-        if !deliverRaw && !processLive && !runHist {
+        let flags = frameGate.snapshot()
+        if !flags.deliverRaw && !flags.processLive && !flags.runHist {
             return
         }
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
-        if deliverRaw {
+        if flags.deliverRaw {
             callbacks.invokeRawVideoSample(pixelBuffer, pts: pts)
         }
 
-        if runHist {
-            let now = CFAbsoluteTimeGetCurrent()
-            var computedFPS: Double?
-            frameGateLock.lock()
-            frameGateState.frameCounter += 1
-            let elapsed = now - frameGateState.fpsWindowStart
-            if elapsed >= 0.5 {
-                computedFPS = Double(frameGateState.frameCounter) / elapsed
-                frameGateState.frameCounter = 0
-                frameGateState.fpsWindowStart = now
-            }
-            frameGateLock.unlock()
-
-            if let fps = computedFPS {
+        if flags.runHist {
+            if let fps = frameGate.tickHistogramFPS(now: CFAbsoluteTimeGetCurrent()) {
                 let hist = histogramAnalyzer.analyze(pixelBuffer: pixelBuffer, step: 12)
                 Task { @MainActor [weak self] in
                     self?.previewFPS = fps
@@ -1324,7 +1310,7 @@ extension AGCameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptur
             }
         }
 
-        if processLive {
+        if flags.processLive {
             callbacks.invokeVideoFrame(pixelBuffer, pts: pts)
         }
     }

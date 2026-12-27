@@ -49,6 +49,7 @@ public final class AGVideoEngine: ObservableObject {
         private var audioInput: AVAssetWriterInput?
         private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
         private var config: WriterSessionConfig?
+        private var startPTS: CMTime?
 
         func begin(writer: AVAssetWriter, videoInput: AVAssetWriterInput, audioInput: AVAssetWriterInput, adaptor: AVAssetWriterInputPixelBufferAdaptor, config: WriterSessionConfig) {
             lock.lock()
@@ -57,9 +58,26 @@ public final class AGVideoEngine: ObservableObject {
             self.audioInput = audioInput
             self.adaptor = adaptor
             self.config = config
+            self.startPTS = nil
             self.accepting = true
             self.didReportFailure = false
             lock.unlock()
+        }
+
+        func ensureSessionStarted(writer: AVAssetWriter, at pts: CMTime) {
+            lock.lock()
+            let needStart = (startPTS == nil)
+            if needStart { startPTS = pts }
+            lock.unlock()
+            if needStart {
+                writer.startSession(atSourceTime: pts)
+            }
+        }
+
+        func hasStartedSession() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return startPTS != nil
         }
 
         func snapshotIfAccepting() -> (writer: AVAssetWriter, vIn: AVAssetWriterInput, aIn: AVAssetWriterInput, adaptor: AVAssetWriterInputPixelBufferAdaptor, config: WriterSessionConfig)? {
@@ -118,6 +136,7 @@ public final class AGVideoEngine: ObservableObject {
             audioInput = nil
             adaptor = nil
             config = nil
+            startPTS = nil
             lock.unlock()
         }
     }
@@ -125,7 +144,6 @@ public final class AGVideoEngine: ObservableObject {
     private let gate = SubmissionGate()
     private let backpressure = IGVideoBackpressureTracker()
     private var assetWriter: AVAssetWriter?
-    private var startPTS: CMTime?
     private let writerQueue = DispatchQueue(label: "com.mindgrind.igcam.videowriter", qos: .userInitiated)
     /// 16-bit half-float working CIContext preserves full 10-bit HDR HLG / Apple Log / Log 2 precision during resize/conversion!
     private let ciContext = CIContext(options: [
@@ -318,7 +336,6 @@ public final class AGVideoEngine: ObservableObject {
         }
 
         self.assetWriter = writer
-        self.startPTS = nil
         self.recordedDurationSeconds = 0.0
         self.lastError = nil
         self.recordingStartDate = Date()
@@ -370,10 +387,7 @@ public final class AGVideoEngine: ObservableObject {
             }
             guard self.backpressure.acceptVideoTimestamp(presentationTime) else { return }
 
-            if self.startPTS == nil {
-                self.startPTS = presentationTime
-                writer.startSession(atSourceTime: presentationTime)
-            }
+            self.gate.ensureSessionStarted(writer: writer, at: presentationTime)
             guard vIn.isReadyForMoreMediaData else {
                 self.backpressure.recordVideoWriterBusyDrop()
                 return
@@ -447,7 +461,7 @@ public final class AGVideoEngine: ObservableObject {
                 self.reportWriterFailureIfNeeded(writer: writer, fallback: "Video writer stopped during audio append.")
                 return
             }
-            guard self.startPTS != nil else { return }
+            guard self.gate.hasStartedSession() else { return }
             guard self.backpressure.acceptAudioTimestamp(pts) else { return }
             guard aIn.isReadyForMoreMediaData else {
                 self.backpressure.recordAudioWriterBusyDrop()
@@ -472,10 +486,7 @@ public final class AGVideoEngine: ObservableObject {
             }
             guard self.backpressure.acceptVideoTimestamp(presentationTime) else { return }
 
-            if self.startPTS == nil {
-                self.startPTS = presentationTime
-                writer.startSession(atSourceTime: presentationTime)
-            }
+            self.gate.ensureSessionStarted(writer: writer, at: presentationTime)
             guard vIn.isReadyForMoreMediaData,
                   let pool = adaptor.pixelBufferPool else {
                 self.backpressure.recordVideoWriterBusyDrop()
@@ -535,7 +546,7 @@ public final class AGVideoEngine: ObservableObject {
                     cont.resume(returning: false)
                     return
                 }
-                let started = (self.startPTS != nil)
+                let started = self.gate.hasStartedSession()
                 finishInputs?.vIn.markAsFinished()
                 finishInputs?.aIn.markAsFinished()
                 cont.resume(returning: started)
