@@ -1,4 +1,5 @@
 import XCTest
+import AVFoundation
 import CoreImage
 import CoreMedia
 import ImageIO
@@ -524,6 +525,8 @@ final class IGCamTests: XCTestCase {
         tracker.recordAudioAppended(pts: a0)
         XCTAssertTrue(tracker.acceptAudioTimestamp(a1))
         tracker.recordAudioAppended(pts: a1)
+        // Duplicate/equal audio timestamp MUST be rejected just like video
+        XCTAssertFalse(tracker.acceptAudioTimestamp(a1))
         XCTAssertFalse(tracker.acceptAudioTimestamp(CMTime(value: 512, timescale: 48000)))
         tracker.recordAudioWriterBusyDrop()
 
@@ -535,9 +538,9 @@ final class IGCamTests: XCTestCase {
         XCTAssertEqual(snap.videoFramesDroppedBakeQueueFull, 1)
         XCTAssertEqual(snap.totalVideoDrops, 4)
         XCTAssertEqual(snap.audioSamplesAppended, 2)
-        XCTAssertEqual(snap.audioSamplesDroppedOutOfOrder, 1)
+        XCTAssertEqual(snap.audioSamplesDroppedOutOfOrder, 2)
         XCTAssertEqual(snap.audioSamplesDroppedWriterBusy, 1)
-        XCTAssertEqual(snap.totalAudioDrops, 2)
+        XCTAssertEqual(snap.totalAudioDrops, 3)
     }
 
     func testExternalStorageAccessHandlesRevokedStaleRepeatedAndReplacement() throws {
@@ -762,5 +765,51 @@ final class IGCamTests: XCTestCase {
         XCTAssertEqual(snap.audioSamplesAppended, 4)
         XCTAssertEqual(snap.audioSamplesDroppedWriterBusy, 1)
         XCTAssertEqual(snap.videoFramesDroppedWriterBusy, 3)
+    }
+
+    func testPanoramaAtomicFrameStorageNeverDropsAcceptedFrame() {
+        let tracker = IGPanoramaSessionTracker()
+        let s1 = tracker.beginSession(maxFrames: 3)
+        XCTAssertTrue(tracker.requestFrame(sessionID: s1))
+        XCTAssertTrue(tracker.requestFrame(sessionID: s1))
+        XCTAssertEqual(tracker.claimPendingFrame(), s1)
+        XCTAssertEqual(tracker.claimPendingFrame(), s1)
+
+        // Frame 1 completes and is stored atomically; stop happens IMMEDIATELY with zero MainActor hop!
+        XCTAssertEqual(tracker.completeRenderAndStore(sessionID: s1, frame: "f1"), 1)
+        // Even if frame 2 finishes before finalize runs, finalizeAndTakeFrames returns BOTH accepted frames
+        XCTAssertEqual(tracker.completeRenderAndStore(sessionID: s1, frame: "f2"), 2)
+        let taken = tracker.finalizeAndTakeFrames(sessionID: s1, as: String.self)
+        XCTAssertEqual(taken, ["f1", "f2"])
+        // Repeated finalize returns nil (idempotent)
+        XCTAssertNil(tracker.finalizeAndTakeFrames(sessionID: s1, as: String.self))
+
+        // Late render completing into a new session is rejected and cannot contaminate s2
+        let s2 = tracker.beginSession(maxFrames: 3)
+        XCTAssertTrue(tracker.requestFrame(sessionID: s2))
+        XCTAssertEqual(tracker.claimPendingFrame(), s2)
+        XCTAssertNil(tracker.completeRenderAndStore(sessionID: s1, frame: "stale"))
+        XCTAssertEqual(tracker.completeRenderAndStore(sessionID: s2, frame: "fresh"), 1)
+        XCTAssertEqual(tracker.finalizeAndTakeFrames(sessionID: s2, as: String.self), ["fresh"])
+        XCTAssertEqual(tracker.trackedSessionCount, 0)
+    }
+
+    func testRuntimeErrorClassificationAndRecoveryBudget() {
+        let reset = IGRuntimeErrorDecision.classify(errorCode: AVError.Code.mediaServicesWereReset.rawValue)
+        XCTAssertTrue(reset.recoverable)
+        XCTAssertTrue(reset.needsReconfigure)
+
+        let denied = IGRuntimeErrorDecision.classify(errorCode: AVError.Code.applicationIsNotAuthorizedToUseDevice.rawValue)
+        XCTAssertFalse(denied.recoverable)
+        XCTAssertNotNil(denied.userGuidance)
+
+        let disconnected = IGRuntimeErrorDecision.classify(errorCode: AVError.Code.deviceNotConnected.rawValue)
+        XCTAssertFalse(disconnected.recoverable)
+
+        var budget = IGRuntimeRecoveryBudget(maxAttempts: 2, windowSeconds: 10.0)
+        XCTAssertTrue(budget.consumeIfAllowed(now: 1.0))
+        XCTAssertTrue(budget.consumeIfAllowed(now: 3.0))
+        XCTAssertFalse(budget.consumeIfAllowed(now: 5.0)) // capped inside 10s window
+        XCTAssertTrue(budget.consumeIfAllowed(now: 12.0)) // allowed again once first attempt ages out
     }
 }

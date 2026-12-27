@@ -110,6 +110,26 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     }
     private let frameGate = FrameGate()
 
+    private final class RuntimeRecoveryBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastErrorCode: Int?
+        private var budget = IGRuntimeRecoveryBudget(maxAttempts: 2, windowSeconds: 10.0)
+
+        func recordError(code: Int?) {
+            lock.lock(); lastErrorCode = code; lock.unlock()
+        }
+
+        func consumeRecoveryDecision(now: CFAbsoluteTime) -> (decision: IGRuntimeErrorDecision, allowed: Bool) {
+            lock.lock()
+            defer { lock.unlock() }
+            let decision = IGRuntimeErrorDecision.classify(errorCode: lastErrorCode)
+            lastErrorCode = nil
+            guard decision.recoverable else { return (decision, false) }
+            return (decision, budget.consumeIfAllowed(now: now))
+        }
+    }
+    private let runtimeRecovery = RuntimeRecoveryBox()
+
     /// Lock-synchronized gate flags read by `videoDataQueue` and updated by `MainActor` (zero data races!).
     nonisolated public var isHistogramEnabled: Bool {
         get { frameGate.getHistogram() }
@@ -225,8 +245,10 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             queue: nil
         ) { [weak self] note in
             guard let self else { return }
-            let err = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription ?? "Unknown camera runtime error"
-            AGLogger.camera.error("AVCaptureSession runtime error: \(err)")
+            let nsErr = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
+            let err = nsErr?.localizedDescription ?? "Unknown camera runtime error"
+            self.runtimeRecovery.recordError(code: nsErr?.code)
+            AGLogger.camera.error("AVCaptureSession runtime error (code \(nsErr?.code ?? -1)): \(err)")
             Task { @MainActor [weak self] in self?.isRunning = false }
             self.callbacks.invokeLifecycleEvent(.runtimeError(err))
         }
@@ -281,6 +303,42 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             Task { @MainActor [weak self] in
                 self?.isRunning = running
                 self?.capabilityReport = report
+            }
+        }
+    }
+
+    /// Reconfigures (when media services reset or inputs disappeared) and restarts the session
+    /// after recoverable runtime errors, capped by `IGRuntimeRecoveryBudget` to avoid restart loops.
+    public func recoverFromRuntimeError(allowStart: Bool, onUnrecoverable: @escaping @Sendable (String) -> Void) {
+        let outcome = runtimeRecovery.consumeRecoveryDecision(now: CFAbsoluteTimeGetCurrent())
+        guard outcome.decision.recoverable else {
+            if let guidance = outcome.decision.userGuidance {
+                onUnrecoverable(guidance)
+            }
+            return
+        }
+        guard outcome.allowed else {
+            onUnrecoverable("Camera paused after repeated errors. Reopen the camera to retry.")
+            return
+        }
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if outcome.decision.needsReconfigure || self.session.inputs.isEmpty {
+                let pos = self.currentDevice?.position ?? .back
+                let lensID = self.currentDevice?.uniqueID
+                if let oldAudio = self.audioInput {
+                    self.session.removeInput(oldAudio)
+                    self.audioInput = nil
+                }
+                self.isConfigured = false
+                self.configureSessionLocked(position: pos, lensID: lensID)
+            }
+            if allowStart && !self.isSuspendedForOverlay && !self.session.isRunning {
+                self.session.startRunning()
+            }
+            let running = self.session.isRunning
+            Task { @MainActor [weak self] in
+                self?.isRunning = running
             }
         }
     }

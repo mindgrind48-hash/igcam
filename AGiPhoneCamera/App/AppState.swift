@@ -93,7 +93,6 @@ public final class AppState: ObservableObject {
     private var astroFrames: [CIImage] = []
     private var astroStart: Date?
     private var astroToken: UUID?
-    private var panoramaFrames: [CIImage] = []
     private var activePanoramaSessionID: UUID?
     private var pendingVideoStart = IGPendingVideoStartTracker()
     private var focusStackTask: Task<Void, Never>?
@@ -171,6 +170,8 @@ public final class AppState: ObservableObject {
                 finalizeLongExposure()
             } else if isAstroCapturing {
                 finalizeAstroCapture()
+            } else if isPanoramaCapturing {
+                togglePanoramaCapture()
             }
             motion.stop()
             camera.isHistogramEnabled = false
@@ -198,6 +199,8 @@ public final class AppState: ObservableObject {
             finalizeLongExposure()
         } else if isAstroCapturing {
             finalizeAstroCapture()
+        } else if isPanoramaCapturing {
+            togglePanoramaCapture()
         }
     }
 
@@ -318,10 +321,16 @@ public final class AppState: ObservableObject {
                         self.camera.startSession()
                     }
                 case .runtimeError(let err):
-                    if self.videoEngine.isRecording {
+                    if self.isCaptureSessionBusy {
                         self.finalizeActiveCaptureForInterruption(reason: "Camera error: \(err)")
                     } else {
                         self.showToast("Camera error: \(err)")
+                    }
+                    let overlayOpen = self.showingLibrary || self.showingSettings || self.showingLUTStudio
+                    self.camera.recoverFromRuntimeError(allowStart: self.isCameraViewVisible && !overlayOpen) { [weak self] msg in
+                        Task { @MainActor [weak self] in
+                            self?.showToast(msg)
+                        }
                     }
                 }
             }
@@ -432,12 +441,10 @@ public final class AppState: ObservableObject {
                                 rendered = CIImage(cgImage: cg)
                             }
                         }
-                        let accepted = self.panoramaTracker.completeRender(sessionID: panoSessionID, succeeded: rendered != nil)
-                        if accepted, let ownedPano = rendered {
+                        if let acceptedCount = self.panoramaTracker.completeRenderAndStore(sessionID: panoSessionID, frame: rendered) {
                             Task { @MainActor [weak self] in
                                 guard let self, self.isPanoramaCapturing, self.activePanoramaSessionID == panoSessionID else { return }
-                                self.panoramaFrames.append(ownedPano)
-                                self.panoramaFramesCount = self.panoramaFrames.count
+                                self.panoramaFramesCount = max(self.panoramaFramesCount, acceptedCount)
                                 AGHaptics.tick()
                             }
                         }
@@ -1173,15 +1180,14 @@ public final class AppState: ObservableObject {
 
     public func togglePanoramaCapture() {
         if isPanoramaCapturing {
-            guard let sid = activePanoramaSessionID, panoramaTracker.finalizeSession(sessionID: sid) else { return }
+            guard let sid = activePanoramaSessionID,
+                  let frames = panoramaTracker.finalizeAndTakeFrames(sessionID: sid, as: CIImage.self) else { return }
             activePanoramaSessionID = nil
             isPanoramaCapturing = false
             if activeCaptureOperation == .panorama { activeCaptureOperation = .idle }
             syncSubsystemPowerStates()
-            let frames = panoramaFrames
             let recipe = settings.renderConfig
             let lensName = camera.activePhysicalCameraName
-            panoramaFrames.removeAll()
             panoramaFramesCount = 0
             guard frames.count >= 2 else {
                 showToast("Pan slowly to capture at least 2 frames.")
@@ -1214,7 +1220,6 @@ public final class AppState: ObservableObject {
             }
         } else {
             guard activeCaptureOperation == .idle else { return }
-            panoramaFrames.removeAll()
             panoramaFramesCount = 0
             let newID = panoramaTracker.beginSession(maxFrames: Self.maxPanoramaFrames)
             activePanoramaSessionID = newID

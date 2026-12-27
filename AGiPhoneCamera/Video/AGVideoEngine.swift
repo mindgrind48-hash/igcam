@@ -538,7 +538,7 @@ public final class AGVideoEngine: ObservableObject {
             }
             guard self.gate.hasStartedSession() else { return }
             guard self.backpressure.acceptAudioTimestamp(pts) else { return }
-            if let lastQueued = self.retryBuffers.audio.lastItem?.pts, CMTimeCompare(pts, lastQueued) < 0 {
+            if let lastQueued = self.retryBuffers.audio.lastItem?.pts, CMTimeCompare(pts, lastQueued) <= 0 {
                 self.backpressure.recordAudioOutOfOrderDrop()
                 return
             }

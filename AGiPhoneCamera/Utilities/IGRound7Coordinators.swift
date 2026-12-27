@@ -54,6 +54,7 @@ public final class IGPanoramaSessionTracker: @unchecked Sendable {
         var accepted: Int = 0
         var isOpen: Bool = true
         var isFinalized: Bool = false
+        var frames: [Any] = []
     }
 
     private let lock = NSLock()
@@ -70,6 +71,7 @@ public final class IGPanoramaSessionTracker: @unchecked Sendable {
         if let oldID = activeSessionID, var old = sessions[oldID] {
             old.isOpen = false
             old.pending = 0
+            old.frames.removeAll(keepingCapacity: false)
             sessions[oldID] = old
             pruneIfDoneLocked(id: oldID)
         }
@@ -114,7 +116,7 @@ public final class IGPanoramaSessionTracker: @unchecked Sendable {
     }
 
     /// Marks one claimed render complete strictly inside its owning `sessionID`.
-    /// Returns `true` ONLY when the frame should be appended to the active session's frame list.
+    /// Returns `true` ONLY when the frame should be accepted into the active session.
     @discardableResult
     public func completeRender(sessionID: UUID, succeeded: Bool) -> Bool {
         lock.lock()
@@ -130,21 +132,50 @@ public final class IGPanoramaSessionTracker: @unchecked Sendable {
         return shouldAccept
     }
 
-    /// Closes and finalizes a session idempotently. Returns `true` AT MOST ONCE per session.
+    /// Atomically accounts for completion AND appends `frame` under the same lock as `finalizeAndTakeFrames`,
+    /// eliminating any race window where an accepted frame could be lost between background render and MainActor stop!
+    /// Returns the updated accepted count when stored, or `nil` when rejected.
     @discardableResult
-    public func finalizeSession(sessionID: UUID) -> Bool {
+    public func completeRenderAndStore<Frame>(sessionID: UUID, frame: Frame?) -> Int? {
         lock.lock()
         defer { lock.unlock() }
-        guard var st = sessions[sessionID], !st.isFinalized else { return false }
+        guard var st = sessions[sessionID] else { return nil }
+        st.inFlight = max(0, st.inFlight - 1)
+        let shouldAccept = (frame != nil) && st.isOpen && !st.isFinalized && activeSessionID == sessionID && st.accepted < st.maxFrames
+        var acceptedCount: Int? = nil
+        if shouldAccept, let frame {
+            st.accepted += 1
+            st.frames.append(frame)
+            acceptedCount = st.accepted
+        }
+        sessions[sessionID] = st
+        pruneIfDoneLocked(id: sessionID)
+        return acceptedCount
+    }
+
+    /// Closes and finalizes a session idempotently, atomically returning every accepted frame.
+    /// Returns `nil` if already finalized or unknown.
+    public func finalizeAndTakeFrames<Frame>(sessionID: UUID, as _: Frame.Type) -> [Frame]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var st = sessions[sessionID], !st.isFinalized else { return nil }
         st.isOpen = false
         st.pending = 0
         st.isFinalized = true
+        let collected = st.frames.compactMap { $0 as? Frame }
+        st.frames.removeAll(keepingCapacity: false)
         sessions[sessionID] = st
         if activeSessionID == sessionID {
             activeSessionID = nil
         }
         pruneIfDoneLocked(id: sessionID)
-        return true
+        return collected
+    }
+
+    /// Closes and finalizes a session idempotently. Returns `true` AT MOST ONCE per session.
+    @discardableResult
+    public func finalizeSession(sessionID: UUID) -> Bool {
+        finalizeAndTakeFrames(sessionID: sessionID, as: Any.self) != nil
     }
 
     public func snapshot(sessionID: UUID) -> SessionSnapshot? {
@@ -539,7 +570,7 @@ public final class IGVideoBackpressureTracker: @unchecked Sendable {
             stats.audioSamplesDroppedOutOfOrder += 1
             return false
         }
-        if let prev = lastAudioPTS, CMTimeCompare(pts, prev) < 0 {
+        if let prev = lastAudioPTS, CMTimeCompare(pts, prev) <= 0 {
             stats.audioSamplesDroppedOutOfOrder += 1
             return false
         }
@@ -652,5 +683,68 @@ public struct IGPendingVideoStartTracker: Sendable {
         guard pendingID == id else { return false }
         pendingID = nil
         return true
+    }
+}
+
+// MARK: - 8. Camera Runtime Error Classification & Bounded Recovery Budget
+
+public struct IGRuntimeErrorDecision: Equatable, Sendable {
+    public let recoverable: Bool
+    public let needsReconfigure: Bool
+    public let userGuidance: String?
+
+    public init(recoverable: Bool, needsReconfigure: Bool, userGuidance: String? = nil) {
+        self.recoverable = recoverable
+        self.needsReconfigure = needsReconfigure
+        self.userGuidance = userGuidance
+    }
+
+    public static func classify(errorCode: Int?) -> IGRuntimeErrorDecision {
+        guard let raw = errorCode, let code = AVError.Code(rawValue: raw) else {
+            return IGRuntimeErrorDecision(recoverable: true, needsReconfigure: false)
+        }
+        switch code {
+        case .mediaServicesWereReset:
+            return IGRuntimeErrorDecision(recoverable: true, needsReconfigure: true)
+        case .applicationIsNotAuthorizedToUseDevice:
+            return IGRuntimeErrorDecision(
+                recoverable: false,
+                needsReconfigure: false,
+                userGuidance: "Camera permission denied. Enable access in Settings > Privacy > Camera."
+            )
+        case .deviceNotConnected:
+            return IGRuntimeErrorDecision(
+                recoverable: false,
+                needsReconfigure: false,
+                userGuidance: "Camera device disconnected. Reopen the camera to reconnect."
+            )
+        case .deviceIsNotAvailableInBackground, .sessionInterrupted:
+            return IGRuntimeErrorDecision(recoverable: false, needsReconfigure: false)
+        default:
+            return IGRuntimeErrorDecision(recoverable: true, needsReconfigure: false)
+        }
+    }
+}
+
+/// Prevents infinite auto-restart loops on broken hardware (max `maxAttempts` inside `windowSeconds`).
+public struct IGRuntimeRecoveryBudget: Sendable {
+    public let maxAttempts: Int
+    public let windowSeconds: Double
+    private var timestamps: [Double] = []
+
+    public init(maxAttempts: Int = 2, windowSeconds: Double = 10.0) {
+        self.maxAttempts = max(1, maxAttempts)
+        self.windowSeconds = max(1.0, windowSeconds)
+    }
+
+    public mutating func consumeIfAllowed(now: Double) -> Bool {
+        timestamps.removeAll { now - $0 > windowSeconds }
+        guard timestamps.count < maxAttempts else { return false }
+        timestamps.append(now)
+        return true
+    }
+
+    public mutating func reset() {
+        timestamps.removeAll()
     }
 }
