@@ -1,0 +1,91 @@
+name: Export igcam Round 7 Intel source as TXT
+
+on:
+  push:
+    branches:
+      - audit/round7-intel-source-export
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout pinned Round 7 Intel source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Assemble complete text source bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          from pathlib import Path
+          import subprocess
+
+          commit = subprocess.check_output(
+              ["git", "rev-parse", "HEAD"], text=True
+          ).strip()
+          paths = subprocess.check_output(
+              ["git", "ls-files", "-z"]
+          ).decode("utf-8").split("\0")
+          paths = [p for p in paths if p]
+
+          text_suffixes = {
+              ".swift", ".metal", ".yml", ".yaml", ".md", ".txt",
+              ".json", ".plist", ".storyboard", ".xcconfig", ".sh",
+              ".py", ".rb", ".xml", ".entitlements", ".gitignore",
+              ".strings", ".h", ".m", ".mm", ".c", ".cpp", ".hpp",
+              ".toml", ".properties"
+          }
+          named_text = {"LICENSE", "NOTICE", "README", ".gitignore"}
+          text_paths = []
+          binary_paths = []
+          for rel in sorted(paths):
+              p = Path(rel)
+              if p.suffix.lower() in text_suffixes or p.name in named_text:
+                  try:
+                      (Path(".") / p).read_text(encoding="utf-8")
+                      text_paths.append(rel)
+                  except (UnicodeDecodeError, OSError):
+                      binary_paths.append(rel)
+              else:
+                  binary_paths.append(rel)
+
+          out = Path("igcam-round7-intel-complete-source.txt")
+          with out.open("w", encoding="utf-8", newline="\n") as f:
+              f.write("IGCAM ROUND 7 INTEL — COMPLETE TEXT SOURCE BUNDLE\n")
+              f.write("Repository: https://github.com/mindgrind48-hash/igcam\n")
+              f.write("Source branch: v1.2.0-round7-intel\n")
+              f.write(f"Source commit: {commit}\n")
+              f.write(f"Text files included: {len(text_paths)}\n")
+              f.write(f"Binary/non-text files indexed: {len(binary_paths)}\n")
+              f.write("\nBINARY / NON-TEXT FILE INDEX\n")
+              for rel in binary_paths:
+                  p = Path(rel)
+                  size = p.stat().st_size if p.exists() else 0
+                  f.write(f"{rel} | {size} bytes\n")
+              f.write("\n")
+              for rel in text_paths:
+                  content = (Path(".") / rel).read_text(encoding="utf-8")
+                  f.write("=" * 100 + "\n")
+                  f.write(f"FILE PATH: {rel}\n")
+                  f.write("=" * 100 + "\n")
+                  f.write(content)
+                  if not content.endswith("\n"):
+                      f.write("\n")
+                  f.write(f"\nEND FILE: {rel}\n\n")
+
+          print(f"Created {out}: {out.stat().st_size} bytes")
+          print(f"Text files: {len(text_paths)}; binary/non-text: {len(binary_paths)}")
+          PY
+
+      - name: Upload TXT bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: igcam-round7-intel-complete-source-txt
+          path: igcam-round7-intel-complete-source.txt
+          if-no-files-found: error
+          retention-days: 14
