@@ -222,13 +222,15 @@ public final class AGSettingsStore: ObservableObject {
 
     /// Stores a security-scoped bookmark for the selected external folder so access survives app relaunches.
     public func setExternalStorageFolder(_ url: URL) throws {
-        if let prev = activeSecurityScopedURL {
-            prev.stopAccessingSecurityScopedResource()
-            activeSecurityScopedURL = nil
-        }
-        let started = url.startAccessingSecurityScopedResource()
-        if started {
-            activeSecurityScopedURL = url
+        let sameURL = (activeSecurityScopedURL?.standardizedFileURL == url.standardizedFileURL)
+        if !sameURL {
+            if let prev = activeSecurityScopedURL {
+                prev.stopAccessingSecurityScopedResource()
+                activeSecurityScopedURL = nil
+            }
+            if url.startAccessingSecurityScopedResource() {
+                activeSecurityScopedURL = url
+            }
         }
         let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
         externalStorageBookmark = bookmark
@@ -236,17 +238,22 @@ public final class AGSettingsStore: ObservableObject {
         save()
     }
 
-    /// Resolves and activates the persisted external storage folder bookmark; returns `nil` if stale/missing.
+    /// Resolves and activates the persisted external storage folder bookmark without accumulating
+    /// unbalanced `startAccessingSecurityScopedResource()` calls for the same URL.
     public func resolveExternalStorageURL() -> (url: URL?, warning: String?) {
         guard recordToExternalStorage else { return (nil, nil) }
         if let data = externalStorageBookmark {
             var stale = false
             if let resolved = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
-                if let prev = activeSecurityScopedURL, prev != resolved {
-                    prev.stopAccessingSecurityScopedResource()
-                }
-                if resolved.startAccessingSecurityScopedResource() {
-                    activeSecurityScopedURL = resolved
+                let alreadyActive = (activeSecurityScopedURL?.standardizedFileURL == resolved.standardizedFileURL)
+                if !alreadyActive {
+                    if let prev = activeSecurityScopedURL {
+                        prev.stopAccessingSecurityScopedResource()
+                        activeSecurityScopedURL = nil
+                    }
+                    if resolved.startAccessingSecurityScopedResource() {
+                        activeSecurityScopedURL = resolved
+                    }
                 }
                 if stale {
                     externalStorageBookmark = try? resolved.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)

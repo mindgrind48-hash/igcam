@@ -97,8 +97,9 @@ public struct AGEditorView: View {
                     Button {
                         appState.library.toggleFavorite(id: item.id)
                     } label: {
-                        Image(systemName: item.isFavorite ? "heart.fill" : "heart")
-                            .foregroundStyle(item.isFavorite ? .red : AGTheme.bone)
+                        let isFav = appState.library.items.first(where: { $0.id == item.id })?.isFavorite ?? item.isFavorite
+                        Image(systemName: isFav ? "heart.fill" : "heart")
+                            .foregroundStyle(isFav ? .red : AGTheme.bone)
                     }
                     Button { showMetadata.toggle() } label: {
                         Image(systemName: "info.circle")
@@ -381,10 +382,30 @@ public struct AGEditorView: View {
 
     private func exportToPhotos(format: AGExportFormat) {
         statusMessage = "Exporting \(format.rawValue)..."
+        let origURL = appState.library.urlForOriginal(item)
+        let renderedURL = appState.library.urlForRendered(item)
+        let rawURL = appState.library.urlForRAW(item)
+        let currentRecipe = recipe
+        let currentGeo = geometry
+        let rawEngine = appState.rawEngine
+        let editor = appState.editor
+        let lensLabel = item.lensLabel
+
         Task {
-            let src = loadFullSourceCI()
-            guard let src,
-                  let data = appState.editor.exportData(originalImage: src, configuration: recipe, geometry: geometry, format: format) else {
+            let data: Data? = await Task.detached(priority: .userInitiated) {
+                autoreleasepool {
+                    let src: CIImage?
+                    if let rawURL,
+                       let dev = rawEngine.developRAW(url: rawURL, settings: .forNatural(intensity: currentRecipe.processingIntensity)) {
+                        src = dev
+                    } else {
+                        src = CIImage(contentsOf: origURL) ?? CIImage(contentsOf: renderedURL)
+                    }
+                    guard let src else { return nil }
+                    return editor.exportData(originalImage: src, configuration: currentRecipe, geometry: currentGeo, format: format)
+                }
+            }.value
+            guard let data else {
                 statusMessage = "Export failed."
                 return
             }
@@ -394,9 +415,9 @@ public struct AGEditorView: View {
                 rawData: nil,
                 format: .heif,
                 livePhotoMovieURL: nil,
-                lensLabel: item.lensLabel,
+                lensLabel: lensLabel,
                 metadata: nil,
-                recipe: recipe,
+                recipe: currentRecipe,
                 groupLabel: "Export \(format.rawValue)"
             )
             statusMessage = "Exported \(format.rawValue) to Photos."

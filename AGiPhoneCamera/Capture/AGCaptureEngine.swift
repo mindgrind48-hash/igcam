@@ -271,6 +271,24 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Inspects actual EXIF-oriented pixel dimensions directly from encoded image bytes
+    /// without decoding the full bitmap (used for exact crop/depth-alignment decisions!).
+    public static func imageDimensions(from data: Data) -> CGSize? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              w > 0, h > 0 else {
+            return nil
+        }
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        // EXIF orientations 5, 6, 7, 8 rotate the pixel buffer by 90°/270°
+        if orientation >= 5 && orientation <= 8 {
+            return CGSize(width: h, height: w)
+        }
+        return CGSize(width: w, height: h)
+    }
+
     /// Encodes a `CGImage` to TIFF / JPEG / HEIF bytes via `ImageIO`, preserving colour space, metadata,
     /// and (when provided on HEIC) `AVDepthData` + `AVPortraitEffectsMatte` auxiliary data so Apple Photos
     /// keeps editable Portrait Depth (`ƒ`) controls!

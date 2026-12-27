@@ -62,14 +62,9 @@ public struct AGProDrawer: View {
                 }
                 .padding(.top, 2)
             }
-            .frame(maxHeight: 220)
         }
-        .padding(16)
-        .background(AGTheme.surface.opacity(0.96), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(AGTheme.glassBorder, lineWidth: 0.8)
-        )
+        .padding(.horizontal, 16)
+        .padding(.bottom, 14)
         .onAppear {
             isoSlider = Double(camera.currentISO)
             shutterLog = log2(max(camera.currentShutterSeconds, 1.0 / 64000.0))

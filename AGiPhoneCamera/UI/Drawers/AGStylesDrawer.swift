@@ -67,7 +67,9 @@ public struct AGStylesDrawer: View {
             }
             .pickerStyle(.segmented)
 
-            if sectionTab == 0 {
+            ScrollView {
+                VStack(spacing: 12) {
+                    if sectionTab == 0 {
                 // 20 Original AG Looks
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -156,18 +158,14 @@ public struct AGStylesDrawer: View {
                         AGLabeledSlider(title: "Saturation", value: $settings.renderConfig.style.saturation, range: -1...1, format: { String(format: "%+.0f", $0 * 100) })
                     }
                 }
-                ScrollView {
-                    VStack(spacing: 8) {
-                        AGLabeledSlider(title: "Vibrance", value: $settings.renderConfig.style.vibrance, range: -1...1, format: { String(format: "%+.0f", $0 * 100) })
-                        AGLabeledSlider(title: "Contrast", value: $settings.renderConfig.style.contrast, range: -1...1, format: { String(format: "%+.0f", $0 * 100) })
-                        AGLabeledSlider(title: "Highlights", value: $settings.renderConfig.style.highlights, range: -1...1, format: { String(format: "%+.0f", $0 * 100) })
-                        AGLabeledSlider(title: "Shadows", value: $settings.renderConfig.style.shadows, range: -1...1, format: { String(format: "%+.0f", $0 * 100) })
-                    }
+                VStack(spacing: 8) {
+                    AGLabeledSlider(title: "Vibrance", value: $settings.renderConfig.style.vibrance, range: -1...1, format: { String(format: "%+.0f", $0 * 100) })
+                    AGLabeledSlider(title: "Contrast", value: $settings.renderConfig.style.contrast, range: -1...1, format: { String(format: "%+.0f", $0 * 100) })
+                    AGLabeledSlider(title: "Highlights", value: $settings.renderConfig.style.highlights, range: -1...1, format: { String(format: "%+.0f", $0 * 100) })
+                    AGLabeledSlider(title: "Shadows", value: $settings.renderConfig.style.shadows, range: -1...1, format: { String(format: "%+.0f", $0 * 100) })
                 }
-                .frame(maxHeight: 110)
             } else {
-                ScrollView {
-                    VStack(spacing: 9) {
+                VStack(spacing: 9) {
                         AGLabeledSlider(title: "Glow Intensity", value: $settings.renderConfig.style.glowIntensity, range: 0...1)
                         AGLabeledSlider(title: "Glow Softness", value: $settings.renderConfig.style.glowSoftness, range: 0.05...1)
                         AGLabeledSlider(title: "Glow Threshold", value: $settings.renderConfig.style.glowThreshold, range: 0.35...0.95)
@@ -200,15 +198,12 @@ public struct AGStylesDrawer: View {
                         AGLabeledSlider(title: "Halation", value: $settings.renderConfig.style.halation, range: 0...1)
                     }
                 }
-                .frame(maxHeight: 200)
+                }
+                .padding(.top, 2)
             }
         }
-        .padding(16)
-        .background(AGTheme.surface.opacity(0.96), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(AGTheme.glassBorder, lineWidth: 0.8)
-        )
+        .padding(.horizontal, 16)
+        .padding(.bottom, 14)
         .alert("Save Film Recipe", isPresented: $showRecipeAlert) {
             TextField("Recipe name", text: $recipeName)
             Button("Save") {

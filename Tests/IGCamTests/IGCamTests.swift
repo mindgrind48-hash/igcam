@@ -378,6 +378,25 @@ final class IGCamTests: XCTestCase {
         XCTAssertEqual(pro, .photo)
     }
 
+    func testImageDimensionsRespectsEXIFRotation() {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(data: nil, width: 40, height: 20, bitsPerComponent: 8, bytesPerRow: 160, space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let cg = ctx.makeImage() else {
+            return XCTFail("Failed creating synthetic CGImage")
+        }
+        // Orientation 6 rotates 40x20 landscape pixels into 20x40 portrait
+        let rotatedData = AGCaptureEngine.encodeImage(cg, as: .jpeg, metadata: [kCGImagePropertyOrientation as String: 6])!
+        let dims = AGCaptureEngine.imageDimensions(from: rotatedData)
+        XCTAssertEqual(dims?.width, 20)
+        XCTAssertEqual(dims?.height, 40)
+
+        // Orientation 1 preserves 40x20
+        let normalData = AGCaptureEngine.encodeImage(cg, as: .jpeg, metadata: [kCGImagePropertyOrientation as String: 1])!
+        let normalDims = AGCaptureEngine.imageDimensions(from: normalData)
+        XCTAssertEqual(normalDims?.width, 40)
+        XCTAssertEqual(normalDims?.height, 20)
+    }
+
     func testPortraitRequiresSoftwareRenderWhenCustomizingApertureOrLighting() {
         var p = AGPortraitSettings()
         p.isEnabled = true

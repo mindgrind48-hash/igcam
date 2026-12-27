@@ -46,6 +46,7 @@ public struct AGSettingsView: View {
                     .foregroundStyle(AGTheme.amber)
                     Button(role: .destructive) {
                         settings.resetAllToStockDefaults()
+                        appState.applyHardwareSettingsToCamera()
                         appState.syncSubsystemPowerStates()
                         AGHaptics.detent()
                     } label: {
@@ -137,9 +138,14 @@ public struct AGSettingsView: View {
                     Toggle("Full 1:1 Square Sensor Ratio", isOn: $settings.centerStage.fullSquareSensor)
                         .tint(AGTheme.amber)
                         .onChange(of: settings.centerStage.fullSquareSensor) { _, val in
-                            let ratio: AGAspectRatio = val ? .oneOne : .threeFour
-                            settings.aspectRatio = ratio
-                            camera.applyDynamicAspectRatio(ratio)
+                            if val {
+                                settings.aspectRatio = .oneOne
+                                camera.applyDynamicAspectRatio(.oneOne)
+                            } else if settings.aspectRatio == .oneOne {
+                                // Only switch away from 1:1 — never clobber Reset All's .fourThree!
+                                settings.aspectRatio = .threeFour
+                                camera.applyDynamicAspectRatio(.threeFour)
+                            }
                         }
                     Toggle("Upscale Front to 24MP (Labeled)", isOn: $settings.centerStage.upscaleFrontTo24MPIfCapped)
                         .tint(AGTheme.amber)

@@ -9,7 +9,6 @@ public struct CameraView: View {
     @State private var baseZoomFactor: CGFloat = 1.0
     @State private var isPinchingZoom = false
     @State private var showReticles = false
-    @State private var reticleLocation: CGPoint = CGPoint(x: 0.5, y: 0.5)
     @State private var drawerDetentHeight: CGFloat = 260
     @State private var drawerDragOffset: CGFloat = 0
 
@@ -178,7 +177,6 @@ public struct CameraView: View {
                             settings.renderConfig.portrait.focusPointY = norm.y
                         }
                         camera.setFocusAndExposurePoint(norm)
-                        reticleLocation = norm
                         withAnimation(.spring(response: 0.25)) { showReticles = true }
                         AGHaptics.softTap()
                     }
@@ -313,7 +311,7 @@ public struct CameraView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 appState.syncSubsystemPowerStates()
-            } else {
+            } else if !appState.isCaptureSessionBusy {
                 camera.setSuspendedForOverlay(true)
                 appState.motion.stop()
             }
@@ -326,16 +324,19 @@ public struct CameraView: View {
     // MARK: Top Bar
 
     private var topBar: some View {
-        HStack(spacing: 8) {
+        let locked = appState.isCaptureSessionBusy
+        return HStack(spacing: 6) {
             Button {
                 appState.showingSettings = true
             } label: {
                 Image(systemName: "gearshape")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(AGTheme.bone)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 34)
                     .agGlassPill()
             }
+            .disabled(locked)
+            .opacity(locked ? 0.45 : 1.0)
 
             Button {
                 let modes = AGFlashMode.allCases
@@ -345,9 +346,9 @@ public struct CameraView: View {
                 AGHaptics.tick()
             } label: {
                 Image(systemName: camera.flashMode.systemImage)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(camera.flashMode == .off ? AGTheme.bone : AGTheme.amber)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 34)
                     .agGlassPill()
             }
 
@@ -355,7 +356,7 @@ public struct CameraView: View {
             Button {
                 withAnimation { appState.activeDrawer = appState.activeDrawer == .pro ? nil : .pro }
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Text(AGMath.formatShutterDuration(camera.currentShutterSeconds))
                     Text("ISO \(Int(camera.currentISO.rounded()))")
                     if abs(camera.exposureBias) > 0.04 {
@@ -363,13 +364,13 @@ public struct CameraView: View {
                             .foregroundStyle(AGTheme.amber)
                     }
                 }
-                .font(AGTheme.readoutFont(size: 11))
+                .font(AGTheme.readoutFont(size: 10))
                 .foregroundStyle(AGTheme.bone)
-                .padding(.horizontal, 10).padding(.vertical, 8)
+                .padding(.horizontal, 9).padding(.vertical, 8)
                 .agGlassPill()
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             // RAW / Format quick cycle
             Button {
@@ -382,9 +383,11 @@ public struct CameraView: View {
                 Text(settings.captureFormat.rawValue)
                     .font(AGTheme.readoutFont(size: 10, weight: .bold))
                     .foregroundStyle(settings.captureFormat.isRAW ? .black : AGTheme.bone)
-                    .padding(.horizontal, 9).padding(.vertical, 8)
+                    .padding(.horizontal, 8).padding(.vertical, 8)
                     .agGlassPill(highlighted: settings.captureFormat.isRAW)
             }
+            .disabled(locked)
+            .opacity(locked ? 0.45 : 1.0)
 
             // Aspect ratio quick cycle (also updates dynamicAspectRatio on square Center Stage sensor!)
             Button {
@@ -401,9 +404,11 @@ public struct CameraView: View {
                 Text(settings.aspectRatio.rawValue)
                     .font(AGTheme.readoutFont(size: 10, weight: .semibold))
                     .foregroundStyle(AGTheme.bone)
-                    .padding(.horizontal, 8).padding(.vertical, 8)
+                    .padding(.horizontal, 7).padding(.vertical, 8)
                     .agGlassPill()
             }
+            .disabled(locked)
+            .opacity(locked ? 0.45 : 1.0)
 
             // Fit / Fill toggle (prevents unwanted zoomed crop on square front sensor)
             Button {
@@ -418,15 +423,16 @@ public struct CameraView: View {
             }
 
             // One-tap Reset button whenever any filter/beauty/effect is active
-            if settings.needsGPUViewfinder {
+            if settings.needsGPUViewfinder && !locked {
                 Button {
                     settings.resetAllToStockDefaults()
+                    appState.applyHardwareSettingsToCamera()
                     appState.syncSubsystemPowerStates()
                     appState.showToast("Reset to Stock Camera (0 GPU load)")
                     AGHaptics.detent()
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(.black)
                         .frame(width: 32, height: 32)
                         .background(AGTheme.amber, in: Circle())
@@ -440,9 +446,9 @@ public struct CameraView: View {
                 AGHaptics.softTap()
             } label: {
                 Image(systemName: "chart.bar.fill")
-                    .font(.system(size: 14))
+                    .font(.system(size: 13))
                     .foregroundStyle(settings.overlays.showHistogram ? .black : AGTheme.bone)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 32, height: 32)
                     .agGlassPill(highlighted: settings.overlays.showHistogram)
             }
         }
@@ -471,7 +477,8 @@ public struct CameraView: View {
                 quickPill(title: "Pro", icon: "slider.horizontal.3", drawer: .pro, active: appState.activeDrawer == .pro)
             }
 
-            // Lens Selector Rail (0.5×, 1×, 2×, 4×, 8×)
+            // Lens Selector Rail (0.5×, 1×, 2×, 4×, 8×) — locked while capturing
+            let captureBusy = appState.isCaptureSessionBusy
             HStack(spacing: 6) {
                 let rearLenses = camera.capabilityReport.availableLenses.filter { $0.position == .back }
                 if rearLenses.isEmpty {
@@ -484,7 +491,7 @@ public struct CameraView: View {
                     ForEach(rearLenses) { lens in
                         let isSelected = camera.activeLens?.id == lens.id || (camera.activeLens == nil && lens.displayName == "1×")
                         Button {
-                            guard !appState.videoEngine.isRecording else { return }
+                            guard !captureBusy else { return }
                             camera.selectLens(lens)
                             if appState.selectedMode == .video {
                                 camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: settings.videoFPS, stabilizationEnabled: settings.videoStabilizationEnabled)
@@ -497,11 +504,13 @@ public struct CameraView: View {
                                 .background(isSelected ? AGTheme.amber : Color.black.opacity(0.5), in: Circle())
                                 .overlay(Circle().strokeBorder(isSelected ? AGTheme.amber : AGTheme.glassBorder, lineWidth: 0.7))
                         }
+                        .disabled(captureBusy)
                     }
                 }
             }
+            .opacity(captureBusy ? 0.45 : 1.0)
 
-            // Mode Rail
+            // Mode Rail — locked while recording / stacking / Panorama active
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 18) {
                     ForEach(AGCameraMode.allCases) { mode in
@@ -514,10 +523,12 @@ public struct CameraView: View {
                                 .foregroundStyle(active ? AGTheme.amber : AGTheme.bone.opacity(0.7))
                                 .tracking(0.8)
                         }
+                        .disabled(captureBusy && !active)
                     }
                 }
                 .padding(.horizontal, 20)
             }
+            .opacity(captureBusy ? 0.45 : 1.0)
 
             // Shutter Row (Library Thumb · Shutter · Flip Camera)
             HStack {
@@ -544,6 +555,8 @@ public struct CameraView: View {
                             .strokeBorder(AGTheme.glassBorder, lineWidth: 1)
                     )
                 }
+                .disabled(captureBusy)
+                .opacity(captureBusy ? 0.45 : 1.0)
 
                 Spacer()
 
@@ -572,7 +585,7 @@ public struct CameraView: View {
                 Spacer()
 
                 Button {
-                    guard !appState.videoEngine.isRecording else { return }
+                    guard !captureBusy else { return }
                     camera.toggleFrontRearCamera()
                     if appState.selectedMode == .video {
                         camera.applyVideoColorProfile(settings.videoColorProfile, resolution: settings.videoResolution, fps: settings.videoFPS, stabilizationEnabled: settings.videoStabilizationEnabled)
@@ -585,6 +598,8 @@ public struct CameraView: View {
                         .background(Color.black.opacity(0.46), in: Circle())
                         .overlay(Circle().strokeBorder(AGTheme.glassBorder, lineWidth: 0.8))
                 }
+                .disabled(captureBusy)
+                .opacity(captureBusy ? 0.45 : 1.0)
             }
             .padding(.horizontal, 28)
             .padding(.top, 2)
@@ -652,9 +667,10 @@ public struct CameraView: View {
                 }
             }
             .frame(maxHeight: CGFloat(liveHeight))
+            .clipped()
         }
-        .background(AGTheme.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(AGTheme.glassBorder, lineWidth: 0.7))
+        .background(AGTheme.surface.opacity(0.95), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(AGTheme.glassBorder, lineWidth: 0.8))
     }
 
     private func formatDuration(_ sec: Double) -> String {
