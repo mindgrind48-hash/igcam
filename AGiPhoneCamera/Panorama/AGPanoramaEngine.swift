@@ -129,15 +129,15 @@ public final class AGPanoramaEngine: @unchecked Sendable {
 
         guard renderedFrames.count >= 2 else { return nil }
 
-        // If the projected canvas exceeds 24 MP or maxCanvasDimension, uniformly scale all frames & offsets
-        // so valid 11–12 frame panoramas still stitch cleanly inside the safe memory budget!
-        var (finalFrames, finalOffsets) = Self.fitToCanvasBudgetIfNeeded(frames: renderedFrames, offsets: offsets)
-        renderedFrames.removeAll(keepingCapacity: false)
+        // Release last registration reference BEFORE downscaling so the final frame isn't pinned twice.
         prevFrameBuf = ([], 0, 0)
-        let stitchedFrameCount = finalFrames.count
-        let stitchedResult = Self.stitchToRGBA8Data(finalFrames, offsets: finalOffsets, gains: gains)
+        // If the projected canvas exceeds 24 MP or maxCanvasDimension, uniformly scale all frames & offsets
+        // in place (releasing each unscaled frame immediately) so peak memory stays bounded!
+        Self.fitToCanvasBudgetIfNeeded(frames: &renderedFrames, offsets: &offsets)
+        let stitchedFrameCount = renderedFrames.count
+        let stitchedResult = Self.stitchToRGBA8Data(renderedFrames, offsets: offsets, gains: gains)
         // Release all source frames (up to 160 MB) BEFORE wrapping the output buffer in CGImage.
-        finalFrames.removeAll(keepingCapacity: false)
+        renderedFrames.removeAll(keepingCapacity: false)
         guard let stitched = stitchedResult,
               stitched.width > 0,
               stitched.height > 0,
@@ -227,9 +227,9 @@ public final class AGPanoramaEngine: @unchecked Sendable {
     }
 
     private static func fitToCanvasBudgetIfNeeded(
-        frames: [(bytes: [UInt8], width: Int, height: Int)],
-        offsets: [CGPoint]
-    ) -> ([(bytes: [UInt8], width: Int, height: Int)], [CGPoint]) {
+        frames: inout [(bytes: [UInt8], width: Int, height: Int)],
+        offsets: inout [CGPoint]
+    ) {
         var minX = Double.infinity, minY = Double.infinity
         var maxX = -Double.infinity, maxY = -Double.infinity
         for (i, f) in frames.enumerated() {
@@ -243,11 +243,14 @@ public final class AGPanoramaEngine: @unchecked Sendable {
         let areaScale = sqrt(Double(maxCanvasPixels) * 0.94 / max(1.0, cw * ch))
         let dimScale = Double(maxCanvasDimension) * 0.94 / max(cw, ch)
         let scale = min(1.0, min(areaScale, dimScale))
-        guard scale < 0.999 else { return (frames, offsets) }
+        guard scale < 0.999 else { return }
 
-        let scaledFrames = frames.map { downscaleRGBA($0, scale: scale) }
-        let scaledOffsets = offsets.map { CGPoint(x: $0.x * CGFloat(scale), y: $0.y * CGFloat(scale)) }
-        return (scaledFrames, scaledOffsets)
+        // Downscale each slot in place so at most one old frame coexists with its smaller replacement.
+        for i in frames.indices {
+            let scaled = downscaleRGBA(frames[i], scale: scale)
+            frames[i] = scaled
+            offsets[i] = CGPoint(x: offsets[i].x * CGFloat(scale), y: offsets[i].y * CGFloat(scale))
+        }
     }
 
     private static func downscaleRGBA(

@@ -249,6 +249,25 @@ public final class AGVideoEngine: ObservableObject {
         portrait ? (resolution.height, resolution.width) : (resolution.width, resolution.height)
     }
 
+    /// Maps an unrotated `videoDataOutput` sensor stream + `RotationCoordinator` horizon angle
+    /// to writer dimensions and metadata `AVAssetWriterInput.transform` (avoids per-frame pixel rotation).
+    nonisolated public static func writerRotationConfig(
+        captureAngleDegrees: CGFloat,
+        targetPortrait: Bool
+    ) -> (writerPortrait: Bool, transform: CGAffineTransform) {
+        let normalized = (Int((captureAngleDegrees / 90.0).rounded()) * 90 % 360 + 360) % 360
+        switch normalized {
+        case 90:
+            return (writerPortrait: false, transform: CGAffineTransform(rotationAngle: .pi * 0.5))
+        case 270:
+            return (writerPortrait: false, transform: CGAffineTransform(rotationAngle: .pi * 1.5))
+        case 180:
+            return (writerPortrait: targetPortrait, transform: CGAffineTransform(rotationAngle: .pi))
+        default:
+            return (writerPortrait: targetPortrait, transform: .identity)
+        }
+    }
+
     /// Returns `true` for Apple Log and Apple Log 2 so Core Image skips Rec.709 color conversion
     /// and preserves raw logarithmic code values verbatim during any resize.
     nonisolated public static func shouldBypassColorConversion(for colorProfile: AGVideoColorProfile) -> Bool {
@@ -287,6 +306,7 @@ public final class AGVideoEngine: ObservableObject {
         codec: AGVideoCodec,
         colorProfile: AGVideoColorProfile,
         portrait: Bool = false,
+        rotationTransform: CGAffineTransform = .identity,
         externalStorageDirectory: URL? = nil
     ) throws -> Bool {
         guard !isRecording && !isFinishing else {
@@ -308,6 +328,8 @@ public final class AGVideoEngine: ObservableObject {
         try? FileManager.default.removeItem(at: outURL)
 
         let fileType: AVFileType = (extName == "mov") ? .mov : .mp4
+        // Note (iOS 27.0+ Beta API): AVAssetWriter.isProVideoStorageSupported / usesProVideoStorage
+        // should be evaluated for ProRes on Xcode 27 / iOS 27 SDK (unavailable on iOS 26.5 SDK used in CI).
         let writer = try AVAssetWriter(outputURL: outURL, fileType: fileType)
 
         let avCodec: AVVideoCodecType
@@ -366,6 +388,7 @@ public final class AGVideoEngine: ObservableObject {
 
         let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         vInput.expectsMediaDataInRealTime = true
+        vInput.transform = rotationTransform
         guard writer.canAdd(vInput) else {
             throw IGVideoError.cannotAddVideoInput
         }

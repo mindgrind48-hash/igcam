@@ -10,6 +10,7 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     // MARK: Published State
     @Published public private(set) var isRunning = false
     @Published public private(set) var isAuthorized = false
+    @Published public private(set) var isMicrophoneAuthorized = false
     @Published public private(set) var authorizationMessage: String? = nil
     @Published public private(set) var capabilityReport: AGDeviceCapabilityReport
     @Published public private(set) var activeLens: AGLensDescriptor?
@@ -48,6 +49,7 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     @Published public private(set) var isAFLocked = false
     @Published public private(set) var flashMode: AGFlashMode = .off
     @Published public private(set) var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
+    @Published public private(set) var systemPressureLevel: AVCaptureDevice.SystemPressureState.Level = .nominal
     @Published public private(set) var activePixelFormatName: String = "YUV 420f"
     @Published public private(set) var liveHistogram: AGHistogramData = .empty()
     @Published public private(set) var previewFPS: Double = 0.0
@@ -164,6 +166,9 @@ public final class AGCameraEngine: NSObject, ObservableObject {
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var rotationObserver: NSKeyValueObservation?
     private var smartFramingObserver: NSKeyValueObservation?
+    private weak var smartFramingDevice: AVCaptureDevice?
+    private var smartFramingEnabledPreference: Bool = false
+    private var suppressVideoDataRotation: Bool = false
     private var thermalObserver: NSObjectProtocol?
     private var sessionObservers: [NSObjectProtocol] = []
     private var currentMirrorFrontPreference: Bool = true
@@ -268,12 +273,13 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         switch status {
         case .authorized:
             isAuthorized = true
+            _ = await ensureMicrophonePermission()
             startSession()
         case .notDetermined:
             let granted = await AVCaptureDevice.requestAccess(for: .video)
             isAuthorized = granted
             if granted {
-                _ = await AVCaptureDevice.requestAccess(for: .audio)
+                _ = await ensureMicrophonePermission()
                 startSession()
             } else {
                 authorizationMessage = "Camera access denied. Enable it in Settings > Privacy > Camera."
@@ -282,6 +288,65 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             isAuthorized = false
             authorizationMessage = "Camera access denied. Enable it in Settings > Privacy > Camera."
         }
+    }
+
+    /// Checks and requests microphone authorization independently from camera permission
+    /// and attaches the audio input once granted so recordings never silently capture silence.
+    @discardableResult
+    public func ensureMicrophonePermission() async -> Bool {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        switch status {
+        case .authorized:
+            isMicrophoneAuthorized = true
+            sessionQueue.async { [weak self] in
+                self?.attachAudioInputIfNeededLocked()
+            }
+            return true
+        case .notDetermined:
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            isMicrophoneAuthorized = granted
+            if granted {
+                sessionQueue.async { [weak self] in
+                    self?.attachAudioInputIfNeededLocked()
+                }
+            }
+            return granted
+        default:
+            isMicrophoneAuthorized = false
+            return false
+        }
+    }
+
+    /// Queues initial hardware preferences on the serial `sessionQueue` BEFORE `startSession()`
+    /// so iOS 26+ `AVCaptureSmartFramingMonitor.enabledFramings` is configured before `startRunning()`.
+    public func primeStartupPreferences(mirrorFront: Bool, videoStabilization: Bool, smartFramingEnabled: Bool) {
+        currentMirrorFrontPreference = mirrorFront
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.smartFramingEnabledPreference = smartFramingEnabled
+            if let conn = self.videoDataOutput.connection(with: .video), conn.isVideoStabilizationSupported {
+                conn.preferredVideoStabilizationMode = videoStabilization ? .auto : .off
+            }
+            if let device = self.currentDevice {
+                self.configureSmartFramingLocked(for: device, enabled: smartFramingEnabled)
+            }
+        }
+    }
+
+    private func attachAudioInputIfNeededLocked() {
+        guard audioInput == nil,
+              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+              let mic = AVCaptureDevice.default(for: .audio),
+              let micIn = try? AVCaptureDeviceInput(device: mic),
+              session.canAddInput(micIn) else {
+            return
+        }
+        session.beginConfiguration()
+        if session.canAddInput(micIn) {
+            session.addInput(micIn)
+            audioInput = micIn
+        }
+        session.commitConfiguration()
     }
 
     public func startSession() {
@@ -410,6 +475,10 @@ public final class AGCameraEngine: NSObject, ObservableObject {
 
         session.sessionPreset = .photo
 
+        // Stop old device's Smart Framing monitor & KVO observers BEFORE replacing the input!
+        stopSmartFramingLocked()
+        telemetryObservers.removeAll()
+
         if let existing = activeInput {
             session.removeInput(existing)
             activeInput = nil
@@ -434,8 +503,9 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         // letting the default `.photo` preset pick a smaller cropped mode.
         selectHighestResolutionPhotoFormatLocked(for: device)
 
-        // Audio input for video mode (non-fatal if absent)
+        // Audio input for video mode (only attach when microphone permission is authorized)
         if audioInput == nil,
+           AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
            let mic = AVCaptureDevice.default(for: .audio),
            let micIn = try? AVCaptureDeviceInput(device: mic),
            session.canAddInput(micIn) {
@@ -523,6 +593,8 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         // Essential camera input + photo & video outputs must all be attached to mark configured!
         setupSucceeded = (activeInput != nil && session.outputs.contains(photoOutput) && session.outputs.contains(videoDataOutput))
 
+        // Configure Smart Framing BEFORE session.startRunning() per Apple's AVCaptureSmartFramingMonitor contract!
+        configureSmartFramingLocked(for: device, enabled: smartFramingEnabledPreference)
         observeDeviceTelemetry(device)
         publishDeviceMetadata(device)
     }
@@ -591,8 +663,9 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             self.currentIsMirrored = mirror
 
             if let conn = self.videoDataOutput.connection(with: .video) {
-                if conn.isVideoRotationAngleSupported(captureAngle) {
-                    conn.videoRotationAngle = captureAngle
+                let videoAngle: CGFloat = self.suppressVideoDataRotation ? 0 : captureAngle
+                if conn.isVideoRotationAngleSupported(videoAngle) {
+                    conn.videoRotationAngle = videoAngle
                 }
                 if conn.isVideoMirroringSupported {
                     conn.isVideoMirrored = mirror
@@ -703,43 +776,76 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         }
     }
 
+    /// Enables or disables unrotated `videoDataOutput` delivery so unbaked video recordings can write
+    /// native sensor orientation and rotate via `AVAssetWriterInput.transform` with zero per-frame copy cost.
+    public func setVideoDataOutputRotationSuppressed(_ suppressed: Bool) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.suppressVideoDataRotation = suppressed
+            let angle: CGFloat = suppressed ? 0 : self.currentRotationAngle
+            if let conn = self.videoDataOutput.connection(with: .video), conn.isVideoRotationAngleSupported(angle) {
+                conn.videoRotationAngle = angle
+            }
+        }
+    }
+
+    private func stopSmartFramingLocked() {
+        smartFramingObserver?.invalidate()
+        smartFramingObserver = nil
+        if #available(iOS 26.0, *), let oldDevice = smartFramingDevice, let monitor = oldDevice.smartFramingMonitor {
+            if (try? oldDevice.lockForConfiguration()) != nil {
+                monitor.stopMonitoring()
+                oldDevice.unlockForConfiguration()
+            }
+        }
+        smartFramingDevice = nil
+    }
+
+    private func configureSmartFramingLocked(for device: AVCaptureDevice, enabled: Bool) {
+        stopSmartFramingLocked()
+        guard #available(iOS 26.0, *), let monitor = device.smartFramingMonitor else { return }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if enabled && !monitor.supportedFramings.isEmpty {
+                monitor.enabledFramings = monitor.supportedFramings
+                try monitor.startMonitoring()
+                smartFramingDevice = device
+                smartFramingObserver = monitor.observe(\.recommendedFraming, options: [.new]) { [weak self, weak device] mon, _ in
+                    guard let self, let observedDevice = device, let rec = mon.recommendedFraming else { return }
+                    self.sessionQueue.async {
+                        guard let dev = self.currentDevice,
+                              dev === observedDevice,
+                              self.smartFramingDevice === observedDevice else { return }
+                        do {
+                            try dev.lockForConfiguration()
+                            defer { dev.unlockForConfiguration() }
+                            if dev.activeFormat.supportedDynamicAspectRatios.contains(rec.aspectRatio) {
+                                dev.setDynamicAspectRatio(rec.aspectRatio, completionHandler: nil)
+                            }
+                            let clampedZ = AGMath.clamp(CGFloat(rec.zoomFactor), min: dev.minAvailableVideoZoomFactor, max: dev.maxAvailableVideoZoomFactor)
+                            dev.ramp(toVideoZoomFactor: clampedZ, withRate: 6.0)
+                            Task { @MainActor [weak self] in self?.zoomFactor = clampedZ }
+                        } catch {
+                            AGLogger.camera.error("Smart framing apply error: \(error.localizedDescription)")
+                        }
+                    }
+                }
+            } else {
+                monitor.stopMonitoring()
+            }
+        } catch {
+            AGLogger.camera.error("Smart framing toggle error: \(error.localizedDescription)")
+        }
+    }
+
     /// Enables or disables Center Stage auto-framing via `AVCaptureSmartFramingMonitor` (iOS 26+).
     public func setSmartFramingEnabled(_ enabled: Bool) {
         sessionQueue.async { [weak self] in
-            guard let self, let device = self.currentDevice else { return }
-            self.smartFramingObserver?.invalidate()
-            self.smartFramingObserver = nil
-
-            if #available(iOS 26.0, *), let monitor = device.smartFramingMonitor {
-                do {
-                    try device.lockForConfiguration()
-                    if enabled && !monitor.supportedFramings.isEmpty {
-                        monitor.enabledFramings = monitor.supportedFramings
-                        try monitor.startMonitoring()
-                        self.smartFramingObserver = monitor.observe(\.recommendedFraming, options: [.new]) { [weak self] mon, _ in
-                            guard let self, let rec = mon.recommendedFraming else { return }
-                            self.sessionQueue.async {
-                                guard let dev = self.currentDevice else { return }
-                                do {
-                                    try dev.lockForConfiguration()
-                                    if dev.activeFormat.supportedDynamicAspectRatios.contains(rec.aspectRatio) {
-                                        dev.setDynamicAspectRatio(rec.aspectRatio, completionHandler: nil)
-                                    }
-                                    let clampedZ = AGMath.clamp(CGFloat(rec.zoomFactor), min: dev.minAvailableVideoZoomFactor, max: dev.maxAvailableVideoZoomFactor)
-                                    dev.ramp(toVideoZoomFactor: clampedZ, withRate: 6.0)
-                                    dev.unlockForConfiguration()
-                                    Task { @MainActor [weak self] in self?.zoomFactor = clampedZ }
-                                } catch {}
-                            }
-                        }
-                    } else {
-                        monitor.stopMonitoring()
-                    }
-                    device.unlockForConfiguration()
-                } catch {
-                    AGLogger.camera.error("Smart framing toggle error: \(error.localizedDescription)")
-                }
-            }
+            guard let self else { return }
+            self.smartFramingEnabledPreference = enabled
+            guard let device = self.currentDevice else { return }
+            self.configureSmartFramingLocked(for: device, enabled: enabled)
         }
     }
 
@@ -804,6 +910,12 @@ public final class AGCameraEngine: NSObject, ObservableObject {
             device.observe(\.lensPosition, options: [.new]) { [weak self] dev, _ in
                 let pos = dev.lensPosition
                 Task { @MainActor [weak self] in self?.currentLensPosition = pos }
+            }
+        )
+        telemetryObservers.append(
+            device.observe(\.systemPressureState, options: [.new, .initial]) { [weak self] dev, _ in
+                let level = dev.systemPressureState.level
+                Task { @MainActor [weak self] in self?.systemPressureLevel = level }
             }
         )
     }
@@ -1029,13 +1141,20 @@ public final class AGCameraEngine: NSObject, ObservableObject {
 
             sessionQueue.async { [weak self] in
                 guard let self, let device = self.currentDevice,
-                      device.isFocusModeSupported(.locked) else {
+                      device.isFocusModeSupported(.locked),
+                      device.isLockingFocusWithCustomLensPositionSupported else {
+                    AGLogger.camera.warning("Custom lens position focus unsupported on active camera.")
                     gate.finish(confirmed: false)
                     return
                 }
                 let clamped = AGMath.clamp(lensPosition, min: 0.0, max: 1.0)
                 do {
                     try device.lockForConfiguration()
+                    guard device.isLockingFocusWithCustomLensPositionSupported else {
+                        device.unlockForConfiguration()
+                        gate.finish(confirmed: false)
+                        return
+                    }
                     device.setFocusModeLocked(lensPosition: clamped) { _ in
                         Task { @MainActor [weak self] in self?.currentLensPosition = clamped }
                         gate.finish(confirmed: true)
@@ -1053,10 +1172,18 @@ public final class AGCameraEngine: NSObject, ObservableObject {
         isManualFocusActive = true
         sessionQueue.async { [weak self] in
             guard let self, let device = self.currentDevice,
-                  device.isFocusModeSupported(.locked) else { return }
+                  device.isFocusModeSupported(.locked),
+                  device.isLockingFocusWithCustomLensPositionSupported else {
+                AGLogger.camera.warning("Custom lens position focus unsupported on active camera.")
+                return
+            }
             let clamped = AGMath.clamp(lensPosition, min: 0.0, max: 1.0)
             do {
                 try device.lockForConfiguration()
+                guard device.isLockingFocusWithCustomLensPositionSupported else {
+                    device.unlockForConfiguration()
+                    return
+                }
                 device.setFocusModeLocked(lensPosition: clamped)
                 device.unlockForConfiguration()
                 Task { @MainActor [weak self] in self?.currentLensPosition = clamped }
@@ -1230,7 +1357,13 @@ public final class AGCameraEngine: NSObject, ObservableObject {
 
     /// Configures and validates the requested video format synchronously on `sessionQueue`,
     /// returning only after hardware format switching and warning publication complete.
-    public func applyVideoColorProfileAndWait(_ profile: AGVideoColorProfile, resolution: AGVideoResolution, fps: Int, stabilizationEnabled: Bool = true) async -> (ok: Bool, warning: String?) {
+    public func applyVideoColorProfileAndWait(
+        _ profile: AGVideoColorProfile,
+        resolution: AGVideoResolution,
+        fps: Int,
+        stabilizationEnabled: Bool = true,
+        suppressVideoDataRotation: Bool = false
+    ) async -> (ok: Bool, warning: String?) {
         isConfiguringVideoFormat = true
         return await withCheckedContinuation { (cont: CheckedContinuation<(ok: Bool, warning: String?), Never>) in
             sessionQueue.async { [weak self] in
@@ -1238,7 +1371,12 @@ public final class AGCameraEngine: NSObject, ObservableObject {
                     cont.resume(returning: (false, "Camera engine unavailable."))
                     return
                 }
+                self.suppressVideoDataRotation = suppressVideoDataRotation
                 let result = self.applyVideoColorProfileLocked(profile: profile, resolution: resolution, fps: fps, stabilizationEnabled: stabilizationEnabled)
+                let angle: CGFloat = suppressVideoDataRotation ? 0 : self.currentRotationAngle
+                if let conn = self.videoDataOutput.connection(with: .video), conn.isVideoRotationAngleSupported(angle) {
+                    conn.videoRotationAngle = angle
+                }
                 cont.resume(returning: result)
             }
         }
@@ -1350,6 +1488,25 @@ public final class AGCameraEngine: NSObject, ObservableObject {
 
     public func currentSupportedMaxPhotoDimensions() -> [CMVideoDimensions] {
         currentDevice?.activeFormat.supportedMaxPhotoDimensions ?? []
+    }
+
+    /// Combines OS `ProcessInfo.ThermalState` with camera-specific `AVCaptureDevice.systemPressureState`
+    /// so preview GPU/Vision work throttles proactively before the ISP interrupts capture.
+    nonisolated public static func effectiveThermalState(
+        thermal: ProcessInfo.ThermalState,
+        pressure: AVCaptureDevice.SystemPressureState.Level
+    ) -> ProcessInfo.ThermalState {
+        let pressureMapped: ProcessInfo.ThermalState
+        if pressure == .shutdown || pressure == .critical {
+            pressureMapped = .critical
+        } else if pressure == .serious {
+            pressureMapped = .serious
+        } else if pressure == .fair {
+            pressureMapped = .fair
+        } else {
+            pressureMapped = .nominal
+        }
+        return pressureMapped.rawValue > thermal.rawValue ? pressureMapped : thermal
     }
 }
 

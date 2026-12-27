@@ -129,9 +129,21 @@ public final class AppState: ObservableObject {
         isCameraViewVisible = true
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         syncSubsystemPowerStates()
+        // Prime startup preferences (including iOS 26+ Smart Framing enabledFramings)
+        // on the serial sessionQueue BEFORE `startRunning()` executes!
+        camera.primeStartupPreferences(
+            mirrorFront: settings.mirrorFrontCamera,
+            videoStabilization: settings.videoStabilizationEnabled,
+            smartFramingEnabled: settings.centerStage.smartFramingEnabled
+        )
         Task {
             await camera.requestPermissionsAndStart()
-            applyHardwareSettingsToCamera()
+            if settings.centerStage.fullSquareSensor {
+                settings.aspectRatio = .oneOne
+                camera.applyDynamicAspectRatio(.oneOne)
+            } else {
+                camera.applyDynamicAspectRatio(settings.aspectRatio)
+            }
             if settings.recordToExternalStorage {
                 let res = settings.resolveExternalStorageURL()
                 if let warn = res.warning {
@@ -241,8 +253,9 @@ public final class AppState: ObservableObject {
         let needsDepth = !overlayOpen && (selectedMode == .portrait || settings.renderConfig.portrait.isEnabled)
         camera.setDepthStreamEnabled(needsDepth)
 
-        // CPU Histogram YUV scan only runs when Histogram toggle is ON and viewfinder is visible
-        camera.isHistogramEnabled = isCameraViewVisible && !overlayOpen && settings.overlays.showHistogram
+        // CPU Histogram YUV scan only runs when Histogram toggle is ON, viewfinder is visible, and pressure is safe
+        let pressureCritical = camera.systemPressureLevel == .critical || camera.systemPressureLevel == .shutdown
+        camera.isHistogramEnabled = isCameraViewVisible && !overlayOpen && settings.overlays.showHistogram && !pressureCritical
 
         // Live GPU preview frame pipeline ONLY runs when preview effects, overlays, stacking, or baked video effects need pixels!
         // Opening Settings/LUT sheet mid-recording MUST NOT freeze video or drop audio/video sync!
@@ -256,7 +269,7 @@ public final class AppState: ObservableObject {
         let longExpInt = max(0.22, settings.longExposureDurationSeconds / 24.0)
         let astroInt = max(0.25, settings.astroMaxSeconds / 36.0)
         let cfgSnap = settings.renderConfig
-        let thermalSnap = camera.thermalState
+        let thermalSnap = AGCameraEngine.effectiveThermalState(thermal: camera.thermalState, pressure: camera.systemPressureLevel)
         let cmpSnap = isBeforeAfterComparing
         let beautyVideoOn = settings.videoLiveBeautyEnabled
         let leActive = isLongExposureActive
@@ -294,6 +307,24 @@ public final class AppState: ObservableObject {
             .sink { [weak self] _ in
                 DispatchQueue.main.async { [weak self] in
                     self?.syncSubsystemPowerStates()
+                }
+            }
+            .store(in: &configCancellables)
+
+        // Proactively throttle preview GPU/histogram load as AVCaptureDevice.systemPressureState rises
+        camera.$systemPressureLevel
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] level in
+                guard let self else { return }
+                self.syncSubsystemPowerStates()
+                if level == .shutdown {
+                    self.showToast("Camera cooling required · System pressure critical")
+                } else if level == .critical {
+                    self.showToast("High camera pressure · Throttling preview load")
+                } else if level == .serious {
+                    self.showToast("Camera warming · Lowering preview load")
                 }
             }
             .store(in: &configCancellables)
@@ -794,7 +825,7 @@ public final class AppState: ObservableObject {
                     groupLabel: grpLabel
                 )
                 let label = wantsPortrait ? "Saved Portrait HEIF (Depth intact)" : "Saved Native HEIF"
-                let vaultSuffix = (saved.photoKitLocalIdentifier == nil) ? " (Vault only)" : ""
+                let vaultSuffix = vaultStatusSuffix(for: saved, separator: " ", wrapParens: true)
                 showToast("\(label)\(s3Note)\(vaultSuffix)")
                 AGHaptics.success()
                 return
@@ -922,7 +953,7 @@ public final class AppState: ObservableObject {
                 groupLabel: groupLbl
             )
             let badge = captured.rawDNGData != nil ? "DNG + \(outputFormat.rawValue)" : outputFormat.rawValue
-            let vaultSuffix = (saved.photoKitLocalIdentifier == nil) ? " (Vault only)" : ""
+            let vaultSuffix = vaultStatusSuffix(for: saved, separator: " ", wrapParens: true)
             showToast("Saved \(badge)\(hdrCountLabel)\(s3Toast)\(vaultSuffix)")
             AGHaptics.success()
         } catch {
@@ -955,7 +986,11 @@ public final class AppState: ObservableObject {
                 }
             }
             do {
-                let frames = try await self.captureEngine.captureFocusBracket(cameraEngine: self.camera, steps: steps)
+                let frames = try await self.captureEngine.captureFocusBracket(
+                    cameraEngine: self.camera,
+                    steps: steps,
+                    supportedDimensions: self.camera.currentSupportedMaxPhotoDimensions()
+                )
                 let ciFrames = frames.compactMap { $0.processedData.flatMap { CIImage(data: $0) } }
                 guard ciFrames.count >= 2 else {
                     self.showToast("Focus stacking needs at least 2 sharp frames.")
@@ -982,7 +1017,7 @@ public final class AppState: ObservableObject {
                     recipe: recipe,
                     groupLabel: "Focus Stack (\(encoded.count))"
                 )
-                let vaultSuffix = (saved.photoKitLocalIdentifier == nil) ? " · Vault only" : ""
+                let vaultSuffix = self.vaultStatusSuffix(for: saved, separator: " · ", wrapParens: false)
                 self.showToast("Focus stack saved (\(encoded.count) frames)\(vaultSuffix)")
                 AGHaptics.success()
             } catch is CancellationError {
@@ -1070,7 +1105,7 @@ public final class AppState: ObservableObject {
                     recipe: recipe,
                     groupLabel: "Stacked \(mode.rawValue) (\(frames.count)f)"
                 )
-                let vaultSuffix = (saved.photoKitLocalIdentifier == nil) ? " (Vault only)" : ""
+                let vaultSuffix = vaultStatusSuffix(for: saved, separator: " ", wrapParens: true)
                 showToast("Saved \(mode.rawValue) · \(frames.count) stacked frames\(vaultSuffix)")
                 AGHaptics.success()
             } catch {
@@ -1151,7 +1186,7 @@ public final class AppState: ObservableObject {
                     recipe: recipe,
                     groupLabel: "Astro (\(frames.count)f)"
                 )
-                let vaultSuffix = (saved.photoKitLocalIdentifier == nil) ? " (Vault only)" : ""
+                let vaultSuffix = vaultStatusSuffix(for: saved, separator: " ", wrapParens: true)
                 showToast("Saved Astro stack · \(frames.count) frames\(vaultSuffix)")
                 AGHaptics.success()
             } catch {
@@ -1194,6 +1229,10 @@ public final class AppState: ObservableObject {
                 groupLabel: "Styles 3 Unlocked (\(result.modeLabel))"
             )
             if saved.photoKitLocalIdentifier != nil {
+                if library.lastSaveError != nil {
+                    AGHaptics.warning()
+                    return "Saved Styles 3 HEIC to Photos (vault index link failed)."
+                }
                 AGHaptics.success()
                 return "Saved Styles 3 HEIC to Photos (\(result.textureSummary))"
             } else {
@@ -1275,7 +1314,7 @@ public final class AppState: ObservableObject {
                     groupLabel: "Pano \(stitched.w)×\(stitched.h)"
                 )
                 if !preserveExistingToast {
-                    let vaultSuffix = (saved.photoKitLocalIdentifier == nil) ? " · Vault only" : ""
+                    let vaultSuffix = self.vaultStatusSuffix(for: saved, separator: " · ", wrapParens: false)
                     self.showToast("Panorama saved (\(stitched.w)×\(stitched.h))\(vaultSuffix)")
                     AGHaptics.success()
                 }
@@ -1295,6 +1334,16 @@ public final class AppState: ObservableObject {
         }
     }
 
+    private func vaultStatusSuffix(for saved: AGVaultItem, separator: String, wrapParens: Bool) -> String {
+        if saved.photoKitLocalIdentifier == nil {
+            return wrapParens ? "\(separator)(Vault only)" : "\(separator)Vault only"
+        }
+        if library.lastSaveError != nil {
+            return wrapParens ? "\(separator)(Photos link unindexed)" : "\(separator)Photos link unindexed"
+        }
+        return ""
+    }
+
     private func flushVideoBakeQueue() async {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             videoBakeQueue.async { cont.resume() }
@@ -1310,6 +1359,7 @@ public final class AppState: ObservableObject {
         Task {
             await flushVideoBakeQueue()
             let url = await videoEngine.stopRecording()
+            camera.setVideoDataOutputRotationSuppressed(false)
             if activeCaptureOperation == .videoFinishing { activeCaptureOperation = .idle }
             syncSubsystemPowerStates()
             let stats = videoEngine.currentStats()
@@ -1335,19 +1385,25 @@ public final class AppState: ObservableObject {
             }
             let startID = pendingVideoStart.begin()
             activeCaptureOperation = .videoRecording
+            let useMetadataRotation = !settings.applyEffectsToVideo && !settings.needsGPUViewfinder
             Task {
+                // Verify microphone authorization independently so video doesn't silently record silence!
+                let micGranted = await camera.ensureMicrophonePermission()
                 // Confirm video format synchronously on sessionQueue BEFORE starting writer!
                 let check = await camera.applyVideoColorProfileAndWait(
                     settings.videoColorProfile,
                     resolution: settings.videoResolution,
                     fps: settings.videoFPS,
-                    stabilizationEnabled: settings.videoStabilizationEnabled
+                    stabilizationEnabled: settings.videoStabilizationEnabled,
+                    suppressVideoDataRotation: useMetadataRotation
                 )
                 // Abort cleanly if an interruption/background cancelled this pending start while awaiting!
                 guard self.pendingVideoStart.consumeIfValid(startID), self.activeCaptureOperation == .videoRecording else {
+                    camera.setVideoDataOutputRotationSuppressed(false)
                     return
                 }
                 guard check.ok else {
+                    camera.setVideoDataOutputRotationSuppressed(false)
                     self.activeCaptureOperation = .idle
                     showToast(check.warning ?? "Requested video format is unavailable.")
                     AGHaptics.error()
@@ -1362,24 +1418,31 @@ public final class AppState: ObservableObject {
                         imageSize: camera.activePreviewImageSize,
                         deviceOrientation: UIDevice.current.orientation
                     )
+                    let rotCfg = useMetadataRotation
+                        ? AGVideoEngine.writerRotationConfig(captureAngleDegrees: camera.activeVideoRotationAngle, targetPortrait: isPortrait)
+                        : (writerPortrait: isPortrait, transform: CGAffineTransform.identity)
                     let didPromote = try videoEngine.startRecording(
                         resolution: settings.videoResolution,
                         fps: settings.videoFPS,
                         codec: settings.videoCodec,
                         colorProfile: settings.videoColorProfile,
-                        portrait: isPortrait,
+                        portrait: rotCfg.writerPortrait,
+                        rotationTransform: rotCfg.transform,
                         externalStorageDirectory: extResult.url
                     )
                     if !videoEngine.isRecording {
+                        camera.setVideoDataOutputRotationSuppressed(false)
                         activeCaptureOperation = .idle
                     }
                     syncSubsystemPowerStates()
+                    let micSuffix = micGranted ? "" : " · No mic audio"
                     if didPromote {
-                        showToast("HEVC Main10 used for 10-bit \(settings.videoColorProfile.rawValue)")
+                        showToast("HEVC Main10 used for 10-bit \(settings.videoColorProfile.rawValue)\(micSuffix)")
                     } else {
-                        showToast("Recording \(settings.videoResolution.rawValue) \(settings.videoFPS)fps · \(settings.videoCodec.rawValue)")
+                        showToast("Recording \(settings.videoResolution.rawValue) \(settings.videoFPS)fps · \(settings.videoCodec.rawValue)\(micSuffix)")
                     }
                 } catch {
+                    camera.setVideoDataOutputRotationSuppressed(false)
                     if activeCaptureOperation == .videoRecording { activeCaptureOperation = .idle }
                     syncSubsystemPowerStates()
                     showToast("Video error: \(error.localizedDescription)")

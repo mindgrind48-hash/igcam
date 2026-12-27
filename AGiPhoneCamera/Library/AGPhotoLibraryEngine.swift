@@ -7,9 +7,10 @@ import Combine
 public struct AGVaultItem: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
     public let createdAt: Date
-    public let fileName: String           // Processed image file (or DNG)
+    public var fileName: String           // Processed image file (or DNG); versioned on edit for crash safety
     public let originalFileName: String   // Untouched original preserved for non-destructive edits!
     public let rawFileName: String?       // Optional paired Bayer/ProRAW DNG
+    public let livePhotoMovieFileName: String? // Optional paired Live Photo QuickTime movie inside vault
     public let isRAW: Bool
     public let isLivePhoto: Bool
     public let groupID: UUID?             // Burst / bracket grouping
@@ -36,16 +37,22 @@ public final class AGPhotoLibraryEngine: ObservableObject {
     @Published public private(set) var photoAuthorizationStatus: PHAuthorizationStatus = .notDetermined
     @Published public private(set) var latestThumbnail: UIImage? = nil
     @Published public private(set) var lastSaveError: String? = nil
+    @Published public private(set) var pendingOrphanCleanupCount: Int = 0
 
     public let vaultDirectory: URL
     private let indexURL: URL
+    private let orphanQueueURL: URL
+    private var orphanCleanupNames: [String] = []
 
     public init(directory: URL? = nil) {
         let root = directory ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
             .appendingPathComponent("AGVault", isDirectory: true)
         self.vaultDirectory = root
         self.indexURL = root.appendingPathComponent("vault_index.json")
+        self.orphanQueueURL = root.appendingPathComponent("orphan_cleanup.json")
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        loadOrphanQueue()
+        retryOrphanCleanup()
         loadIndex()
     }
 
@@ -74,6 +81,13 @@ public final class AGPhotoLibraryEngine: ObservableObject {
             let err = Self.vaultError("The rendered or original image data is empty.")
             lastSaveError = err.localizedDescription
             throw err
+        }
+
+        // Always delete temporary capture `.mov` files once PhotoKit & vault copy finish.
+        defer {
+            if let livePhotoMovieURL, Self.isInsideTemporaryDirectory(livePhotoMovieURL) {
+                try? FileManager.default.removeItem(at: livePhotoMovieURL)
+            }
         }
 
         let id = UUID()
@@ -111,6 +125,8 @@ public final class AGPhotoLibraryEngine: ObservableObject {
         payloads[sidecarFileName] = encodedRecipe
 
         var createdURLs: [URL] = []
+        var persistedMovieFileName: String? = nil
+        var persistedMovieURL: URL? = nil
         do {
             try FileManager.default.createDirectory(
                 at: vaultDirectory,
@@ -120,6 +136,17 @@ public final class AGPhotoLibraryEngine: ObservableObject {
                 let destination = vaultDirectory.appendingPathComponent(name, isDirectory: false)
                 try data.write(to: destination, options: .atomic)
                 createdURLs.append(destination)
+            }
+            if let livePhotoMovieURL, FileManager.default.fileExists(atPath: livePhotoMovieURL.path) {
+                let movieName = "\(id.uuidString).mov"
+                let movieDest = vaultDirectory.appendingPathComponent(movieName, isDirectory: false)
+                if FileManager.default.fileExists(atPath: movieDest.path) {
+                    try FileManager.default.removeItem(at: movieDest)
+                }
+                try FileManager.default.copyItem(at: livePhotoMovieURL, to: movieDest)
+                createdURLs.append(movieDest)
+                persistedMovieFileName = movieName
+                persistedMovieURL = movieDest
             }
         } catch {
             Self.removeFiles(createdURLs)
@@ -135,8 +162,9 @@ public final class AGPhotoLibraryEngine: ObservableObject {
             fileName: fileName,
             originalFileName: originalFileName,
             rawFileName: rawFileName,
+            livePhotoMovieFileName: persistedMovieFileName,
             isRAW: rawData != nil || format.isRAW,
-            isLivePhoto: livePhotoMovieURL != nil,
+            isLivePhoto: persistedMovieFileName != nil,
             groupID: groupID,
             groupLabel: groupLabel,
             rating: 0,
@@ -173,7 +201,7 @@ public final class AGPhotoLibraryEngine: ObservableObject {
             let localIdentifier = await saveToPhotos(
                 primaryData: renderedData,
                 rawData: rawData,
-                livePhotoMovieURL: livePhotoMovieURL
+                livePhotoMovieURL: persistedMovieURL ?? livePhotoMovieURL
             )
             if let localIdentifier,
                let index = items.firstIndex(where: { $0.id == id }) {
@@ -230,6 +258,10 @@ public final class AGPhotoLibraryEngine: ObservableObject {
 
     public func urlForRAW(_ item: AGVaultItem) -> URL? {
         item.rawFileName.map { vaultDirectory.appendingPathComponent($0) }
+    }
+
+    public func urlForLivePhotoMovie(_ item: AGVaultItem) -> URL? {
+        item.livePhotoMovieFileName.map { vaultDirectory.appendingPathComponent($0) }
     }
 
     public static func downsampleThumbnail(from data: Data, maxPixelSize: Int = 220) -> UIImage? {
@@ -291,8 +323,9 @@ public final class AGPhotoLibraryEngine: ObservableObject {
         }
     }
 
-    /// Transactionally updates the rendered image (optional), recipe sidecar, and vault index.
-    /// Rolls back all modified files and in-memory state if any write or index commit fails.
+    /// Crash-safe versioned edit transaction: when updating rendered image bytes, writes to a new
+    /// unique filename, commits `vault_index.json` pointing to it FIRST (leaving the previous image
+    /// untouched if the process terminates mid-edit), and removes the superseded file afterward.
     @discardableResult
     public func updateRecipe(id: UUID, recipe: AGRenderConfiguration, updatedRenderedData: Data?) throws -> AGVaultItem {
         guard let index = items.firstIndex(where: { $0.id == id }) else {
@@ -315,24 +348,10 @@ public final class AGPhotoLibraryEngine: ObservableObject {
             throw err
         }
 
-        let renderedURL = urlForRendered(items[index])
+        let previousItem = items[index]
+        let oldRenderedURL = urlForRendered(previousItem)
         let sidecarURL = vaultDirectory.appendingPathComponent("\(id.uuidString).agrecipe.json")
         let fm = FileManager.default
-
-        var renderedExisted = false
-        var previousRenderedData: Data?
-        if updatedRenderedData != nil {
-            renderedExisted = fm.fileExists(atPath: renderedURL.path)
-            if renderedExisted {
-                do {
-                    previousRenderedData = try Data(contentsOf: renderedURL)
-                } catch {
-                    let err = Self.vaultError("Could not back up existing rendered image before editing: \(error.localizedDescription)")
-                    lastSaveError = err.localizedDescription
-                    throw err
-                }
-            }
-        }
 
         let sidecarExisted = fm.fileExists(atPath: sidecarURL.path)
         var previousSidecarData: Data?
@@ -346,17 +365,15 @@ public final class AGPhotoLibraryEngine: ObservableObject {
             }
         }
 
-        func rollbackFiles(wroteRendered: Bool, wroteSidecar: Bool) {
-            if wroteRendered {
-                if renderedExisted, let previousRenderedData {
-                    do {
-                        try previousRenderedData.write(to: renderedURL, options: .atomic)
-                    } catch {
-                        AGLogger.library.error("CRITICAL: Failed rolling back rendered image \(renderedURL.lastPathComponent): \(error.localizedDescription)")
-                    }
-                } else {
-                    try? fm.removeItem(at: renderedURL)
-                }
+        let ext = oldRenderedURL.pathExtension.isEmpty ? "heic" : oldRenderedURL.pathExtension
+        let newFileName: String = updatedRenderedData == nil
+            ? previousItem.fileName
+            : "\(id.uuidString)_v\(UUID().uuidString.prefix(8)).\(ext)"
+        let newRenderedURL = vaultDirectory.appendingPathComponent(newFileName, isDirectory: false)
+
+        func rollbackPending(wroteNewImage: Bool, wroteSidecar: Bool) {
+            if wroteNewImage {
+                try? fm.removeItem(at: newRenderedURL)
             }
             if wroteSidecar {
                 if sidecarExisted, let previousSidecarData {
@@ -371,41 +388,46 @@ public final class AGPhotoLibraryEngine: ObservableObject {
             }
         }
 
-        var wroteRendered = false
+        var wroteNewImage = false
         var wroteSidecar = false
         do {
             if let updatedRenderedData {
-                try updatedRenderedData.write(to: renderedURL, options: .atomic)
-                wroteRendered = true
+                try updatedRenderedData.write(to: newRenderedURL, options: .atomic)
+                wroteNewImage = true
             }
             try sidecarData.write(to: sidecarURL, options: .atomic)
             wroteSidecar = true
         } catch {
-            rollbackFiles(wroteRendered: wroteRendered, wroteSidecar: wroteSidecar)
+            rollbackPending(wroteNewImage: wroteNewImage, wroteSidecar: wroteSidecar)
             let err = Self.vaultError("Could not write edited files to vault: \(error.localizedDescription)")
             lastSaveError = err.localizedDescription
             AGLogger.library.error("Failed updating vault edit files for \(id): \(error.localizedDescription)")
             throw err
         }
 
-        let previousItem = items[index]
+        items[index].fileName = newFileName
         items[index].recipe = recipe
         do {
             try persistIndexStrict()
-            lastSaveError = nil
-            return items[index]
         } catch {
             items[index] = previousItem
-            rollbackFiles(wroteRendered: wroteRendered, wroteSidecar: wroteSidecar)
+            rollbackPending(wroteNewImage: wroteNewImage, wroteSidecar: wroteSidecar)
             let err = Self.vaultError("Could not commit updated edit to vault index: \(error.localizedDescription)")
             lastSaveError = err.localizedDescription
             AGLogger.library.error("Failed committing updated recipe index for \(id): \(error.localizedDescription)")
             throw err
         }
+
+        lastSaveError = nil
+        if wroteNewImage && newFileName != previousItem.fileName {
+            removeOrQueueOrphans([previousItem.fileName])
+        }
+        return items[index]
     }
 
     /// Index-first transactional deletion: removes the item from `vault_index.json` BEFORE deleting
     /// files on disk so a failed index write can never leave dangling entries referencing deleted photos.
+    /// Any leftover file whose removal fails is queued in `orphan_cleanup.json` for retry.
     public func deleteItem(id: UUID) throws {
         guard let item = items.first(where: { $0.id == id }) else { return }
         let previousItems = items
@@ -421,21 +443,34 @@ public final class AGPhotoLibraryEngine: ObservableObject {
         }
         lastSaveError = nil
 
-        var urls: [URL] = [
-            urlForRendered(item),
-            urlForOriginal(item),
-            vaultDirectory.appendingPathComponent("\(id.uuidString).agrecipe.json")
+        var names: [String] = [
+            item.fileName,
+            item.originalFileName,
+            "\(id.uuidString).agrecipe.json"
         ]
-        if let rawURL = urlForRAW(item) { urls.append(rawURL) }
-        for url in urls {
+        if let rawName = item.rawFileName { names.append(rawName) }
+        if let movieName = item.livePhotoMovieFileName { names.append(movieName) }
+        removeOrQueueOrphans(names)
+    }
+
+    /// Retries removal of any previously queued orphan files from edits or deletions.
+    public func retryOrphanCleanup() {
+        guard !orphanCleanupNames.isEmpty else { return }
+        let fm = FileManager.default
+        var remaining: [String] = []
+        for name in orphanCleanupNames {
+            let url = vaultDirectory.appendingPathComponent(name, isDirectory: false)
+            guard fm.fileExists(atPath: url.path) else { continue }
             do {
-                if FileManager.default.fileExists(atPath: url.path) {
-                    try FileManager.default.removeItem(at: url)
-                }
+                try fm.removeItem(at: url)
             } catch {
-                AGLogger.library.error("Vault index updated, but leftover file removal failed for \(url.lastPathComponent): \(error.localizedDescription)")
+                remaining.append(name)
+                AGLogger.library.error("Orphan retry failed for \(name): \(error.localizedDescription)")
             }
         }
+        orphanCleanupNames = remaining
+        pendingOrphanCleanupCount = remaining.count
+        persistOrphanQueue()
     }
 
     public func filteredItems(searchText: String, favoritesOnly: Bool, rawOnly: Bool, minRating: Int) -> [AGVaultItem] {
@@ -497,6 +532,56 @@ public final class AGPhotoLibraryEngine: ObservableObject {
     private func persistIndexStrict() throws {
         let data = try JSONEncoder().encode(items)
         try data.write(to: indexURL, options: .atomic)
+    }
+
+    private func removeOrQueueOrphans(_ names: [String]) {
+        let fm = FileManager.default
+        var newlyFailed: [String] = []
+        for name in names {
+            let url = vaultDirectory.appendingPathComponent(name, isDirectory: false)
+            guard fm.fileExists(atPath: url.path) else { continue }
+            do {
+                try fm.removeItem(at: url)
+            } catch {
+                newlyFailed.append(name)
+                AGLogger.library.error("Vault index updated, but leftover file removal failed for \(name): \(error.localizedDescription)")
+            }
+        }
+        if !newlyFailed.isEmpty {
+            let combined = Set(orphanCleanupNames).union(newlyFailed)
+            orphanCleanupNames = Array(combined).sorted()
+            pendingOrphanCleanupCount = orphanCleanupNames.count
+            persistOrphanQueue()
+            lastSaveError = "Saved library change, but \(newlyFailed.count) leftover file(s) queued for cleanup."
+        }
+    }
+
+    private func loadOrphanQueue() {
+        guard let data = try? Data(contentsOf: orphanQueueURL),
+              let decoded = try? JSONDecoder().decode([String].self, from: data) else {
+            orphanCleanupNames = []
+            pendingOrphanCleanupCount = 0
+            return
+        }
+        orphanCleanupNames = decoded
+        pendingOrphanCleanupCount = decoded.count
+    }
+
+    private func persistOrphanQueue() {
+        if orphanCleanupNames.isEmpty {
+            try? FileManager.default.removeItem(at: orphanQueueURL)
+            return
+        }
+        if let data = try? JSONEncoder().encode(orphanCleanupNames) {
+            try? data.write(to: orphanQueueURL, options: .atomic)
+        }
+    }
+
+    private static func isInsideTemporaryDirectory(_ url: URL) -> Bool {
+        var tempPath = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        if !tempPath.hasSuffix("/") { tempPath += "/" }
+        let targetPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+        return targetPath.hasPrefix(tempPath)
     }
 
     private static func removeFiles(_ urls: [URL]) {

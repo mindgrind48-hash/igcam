@@ -282,14 +282,19 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
     }
 
     /// Captures a focus-bracket sequence stepping `lensPosition` from `near` to `far`,
-    /// always restoring autofocus even if any capture throws an error.
+    /// honoring active-format `supportedDimensions` so frames stay at 12MP (avoiding 48MP Jetsam spikes)
+    /// and always restoring autofocus even if any capture throws an error.
     public func captureFocusBracket(
         cameraEngine: AGCameraEngine,
         steps: Int,
         nearPosition: Float = 0.08,
-        farPosition: Float = 0.92
+        farPosition: Float = 0.92,
+        supportedDimensions: [CMVideoDimensions] = []
     ) async throws -> [AGCapturedFrameData] {
-        try await Self.runFocusBracketSequence(
+        let resolvedDims = supportedDimensions.isEmpty
+            ? await cameraEngine.currentSupportedMaxPhotoDimensions()
+            : supportedDimensions
+        return try await Self.runFocusBracketSequence(
             steps: steps,
             nearPosition: nearPosition,
             farPosition: farPosition,
@@ -301,7 +306,8 @@ public final class AGCaptureEngine: NSObject, @unchecked Sendable {
                     flashMode: .off,
                     livePhoto: false,
                     zeroShutterLag: false,
-                    enableDepth: false
+                    enableDepth: false,
+                    supportedDimensions: resolvedDims
                 )
             },
             restoreAutoFocus: { await cameraEngine.setAutoFocus() }

@@ -1011,16 +1011,82 @@ final class IGCamTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: originalURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: sidecarURL.path))
 
-        // Once index becomes writable again, updateRecipe and deleteItem both succeed atomically
+        // Once index becomes writable again, updateRecipe (crash-safe versioned swap) and deleteItem succeed
         try FileManager.default.removeItem(at: indexURL)
         let updated = try lib.updateRecipe(id: saved.id, recipe: modifiedRecipe, updatedRenderedData: modifiedBytes)
         XCTAssertEqual(updated.recipe.grading.exposureEV, 1.5, accuracy: 0.001)
-        XCTAssertEqual(try Data(contentsOf: renderedURL), modifiedBytes)
+        XCTAssertNotEqual(updated.fileName, saved.fileName)
+        XCTAssertEqual(try Data(contentsOf: lib.urlForRendered(updated)), modifiedBytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: renderedURL.path))
 
         try lib.deleteItem(id: saved.id)
         XCTAssertTrue(lib.items.isEmpty)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: renderedURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lib.urlForRendered(updated).path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: originalURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: sidecarURL.path))
+    }
+
+    @MainActor
+    func testVaultSaveCapturePreservesLivePhotoMovieAndCleansTempFile() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("IGCamLiveVault-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let tempMovie = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ag_live_test_\(UUID().uuidString).mov")
+        try Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]).write(to: tempMovie)
+        defer { try? FileManager.default.removeItem(at: tempMovie) }
+
+        let lib = AGPhotoLibraryEngine(directory: tempRoot)
+        let img = Data([1, 2, 3, 4])
+        let saved = try await lib.saveCapture(
+            renderedData: img,
+            originalData: img,
+            rawData: nil,
+            format: .heif,
+            livePhotoMovieURL: tempMovie,
+            lensLabel: "1×",
+            metadata: nil,
+            recipe: .stockDefault,
+            saveToSystemPhotos: false
+        )
+
+        XCTAssertTrue(saved.isLivePhoto)
+        let vaultMovieURL = try XCTUnwrap(lib.urlForLivePhotoMovie(saved))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vaultMovieURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempMovie.path))
+
+        try lib.deleteItem(id: saved.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: vaultMovieURL.path))
+    }
+
+    func testVideoWriterRotationConfigUsesMetadataTransformFor90And270() {
+        let r90 = AGVideoEngine.writerRotationConfig(captureAngleDegrees: 90, targetPortrait: true)
+        XCTAssertFalse(r90.writerPortrait)
+        XCTAssertEqual(r90.transform.a, 0, accuracy: 0.001)
+        XCTAssertEqual(r90.transform.b, 1, accuracy: 0.001)
+
+        let r270 = AGVideoEngine.writerRotationConfig(captureAngleDegrees: 270, targetPortrait: true)
+        XCTAssertFalse(r270.writerPortrait)
+        XCTAssertEqual(r270.transform.b, -1, accuracy: 0.001)
+
+        // Square front sensor in portrait reports 0° — must keep portrait dimensions & identity transform!
+        let r0 = AGVideoEngine.writerRotationConfig(captureAngleDegrees: 0, targetPortrait: true)
+        XCTAssertTrue(r0.writerPortrait)
+        XCTAssertEqual(r0.transform, .identity)
+
+        let r180 = AGVideoEngine.writerRotationConfig(captureAngleDegrees: 180, targetPortrait: false)
+        XCTAssertFalse(r180.writerPortrait)
+        XCTAssertEqual(r180.transform.a, -1, accuracy: 0.001)
+    }
+
+    func testEffectiveThermalStateEscalatesOnSystemPressure() {
+        XCTAssertEqual(AGCameraEngine.effectiveThermalState(thermal: .nominal, pressure: .nominal), .nominal)
+        XCTAssertEqual(AGCameraEngine.effectiveThermalState(thermal: .nominal, pressure: .fair), .fair)
+        XCTAssertEqual(AGCameraEngine.effectiveThermalState(thermal: .nominal, pressure: .serious), .serious)
+        XCTAssertEqual(AGCameraEngine.effectiveThermalState(thermal: .nominal, pressure: .critical), .critical)
+        XCTAssertEqual(AGCameraEngine.effectiveThermalState(thermal: .fair, pressure: .shutdown), .critical)
+        XCTAssertEqual(AGCameraEngine.effectiveThermalState(thermal: .serious, pressure: .nominal), .serious)
     }
 }
